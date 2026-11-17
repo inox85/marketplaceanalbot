@@ -1092,7 +1092,7 @@ def select_new_posts(driver):
 # ============================================================
 
 FB_LOGIN_URL_HINTS = ("/login", "login.php", "/recover/")
-FB_CHECKPOINT_URL_HINTS = ("/checkpoint/",)
+FB_CHECKPOINT_URL_HINTS = ("/checkpoint/", "two_step_verification")
 FB_LOGIN_SELECTOR = 'input[name="pass"], form#login_form, form[action*="/login"]'
 
 # Testi cercati SOLO quando il feed non mostra nessun post: altrimenti un
@@ -1234,6 +1234,10 @@ def send_telegram_photo(png_bytes, caption, chat_id):
 
 def report_facebook_problem(driver, kind, detail, group_name, chats):
     now = time.time()
+    interactive = kind in LOGIN_KINDS and LOGIN_RECOVERY_ENABLED
+    if interactive:
+        # il thread principale fermerà i worker e aprirà Chrome con finestra
+        LOGIN_REQUESTED.set()
     with FB_STATE_LOCK:
         FB_STATE["pause_until"] = max(FB_STATE["pause_until"], now + FB_PROBLEM_PAUSE[kind])
         same_problem = FB_STATE["kind"] == kind
@@ -1249,13 +1253,24 @@ def report_facebook_problem(driver, kind, detail, group_name, chats):
     pause_min = FB_PROBLEM_PAUSE[kind] // 60
     print(f"  [{group_name}] PROBLEMA FACEBOOK: {kind} ({detail}). Pausa controlli {pause_min} min.")
 
+    if interactive:
+        action = (
+            "Apro Chrome con finestra (e immagini attive) sullo schermo del "
+            "Raspberry: fai il login lì (anche via VNC). Il monitoraggio "
+            "riprende da solo appena rilevo l'accesso."
+        )
+    else:
+        action = (
+            f"{FB_PROBLEM_HELP[kind]}\n"
+            f"Controlli sospesi per {pause_min} min, poi riprovo."
+        )
+
     text = (
         f"{FB_PROBLEM_LABELS[kind]}\n\n"
         f"Gruppo: {group_name}\n"
         f"Dettaglio: {detail}\n"
         f"Dal: {time.strftime('%d/%m %H:%M', time.localtime(since))}\n\n"
-        f"{FB_PROBLEM_HELP[kind]}\n"
-        f"Controlli sospesi per {pause_min} min, poi riprovo."
+        f"{action}"
     )
 
     try:
@@ -1289,6 +1304,105 @@ def report_facebook_ok(chats):
 def fb_paused():
     with FB_STATE_LOCK:
         return time.time() < FB_STATE["pause_until"]
+
+
+# ============================================================
+# LOGIN INTERATTIVO DI RECUPERO
+# ============================================================
+
+LOGIN_KINDS = ("login", "checkpoint")
+LOGIN_REQUESTED = threading.Event()  # alzato da un worker, gestito dal thread principale
+LOGIN_RECOVERY_ENABLED = False       # impostato in main() se c'è uno schermo su cui aprire Chrome
+LOGIN_POLL_INTERVAL = 5              # secondi tra un controllo e l'altro dell'avvenuto login
+
+
+def ensure_display():
+    """
+    Chrome con finestra ha bisogno di uno schermo. Lanciato via SSH/systemd
+    sul Raspberry DISPLAY di solito manca: se la sessione grafica locale
+    esiste (:0) la usiamo, così la finestra compare sul monitor / in VNC.
+    """
+    if sys.platform in ("win32", "darwin"):
+        return True
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    if Path("/tmp/.X11-unix/X0").exists():
+        os.environ["DISPLAY"] = ":0"
+        return True
+    return False
+
+
+def facebook_logged_in(driver):
+    """Login completato: cookie di sessione presente e nessuna pagina di login/verifica aperta."""
+    url = (driver.current_url or "").lower()
+    if any(h in url for h in FB_LOGIN_URL_HINTS + FB_CHECKPOINT_URL_HINTS):
+        return False
+    if driver.find_elements(By.CSS_SELECTOR, FB_LOGIN_SELECTOR):
+        return False
+    return any(c.get("name") == "c_user" for c in driver.get_cookies())
+
+
+def interactive_login(args, chats):
+    """
+    Apre Chrome sul profilo principale con finestra e immagini (servono
+    per eventuali captcha/verifiche), aspetta che l'utente faccia il login
+    e chiude la finestra. Nel frattempo continua a rispondere ai comandi
+    Telegram e ricorda il login in sospeso ogni FB_PROBLEM_REMIND_INTERVAL.
+    """
+    print("\n=== LOGIN FACEBOOK RICHIESTO: apro Chrome con finestra, attendo l'accesso... ===")
+    driver = None
+    last_remind = time.time()
+    try:
+        while True:
+            try:
+                if driver is None:
+                    driver = build_driver(CHROME_PROFILE, args, interactive=True)
+                    driver.get("https://www.facebook.com/")
+                if facebook_logged_in(driver):
+                    break
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                # tipicamente la finestra chiusa a mano: la riapriamo
+                print(f"Finestra di login non raggiungibile ({type(e).__name__}: {e}), la riapro.")
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                driver = None
+                # se Chrome non riesce proprio a partire non riproviamo a raffica
+                time.sleep(LOGIN_POLL_INTERVAL * 6)
+
+            try:
+                with STATE_LOCK:
+                    process_telegram_commands(chats)
+            except Exception as e:
+                print(f"Errore nei comandi Telegram durante l'attesa del login: {e}")
+
+            if time.time() - last_remind >= FB_PROBLEM_REMIND_INTERVAL:
+                last_remind = time.time()
+                for chat_id in fb_admin_chats(chats):
+                    send_telegram_message(
+                        "⏳ Sto ancora aspettando il login a Facebook nella finestra "
+                        "Chrome aperta sul Raspberry. Il monitoraggio è fermo.",
+                        chat_id,
+                    )
+
+            time.sleep(LOGIN_POLL_INTERVAL)
+
+        print("Login rilevato, riavvio il monitoraggio.")
+        time.sleep(3)  # lascia a Chrome il tempo di scrivere i cookie su disco
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+
+    with FB_STATE_LOCK:
+        FB_STATE["pause_until"] = 0.0
+        FB_STATE["empty_streak"] = 0
+    LOGIN_REQUESTED.clear()
 
 
 # ============================================================
@@ -1342,14 +1456,18 @@ def parse_args():
     return parser.parse_args()
 
 
-def clone_chrome_profile(worker_index):
+def clone_chrome_profile(worker_index, fresh=False):
     """
     Ogni istanza Chrome ha bisogno del proprio --user-data-dir: due processi
     non possono condividere la stessa cartella profilo. Duplichiamo quindi il
     profilo principale (già loggato su Facebook) una volta sola per ciascun
     worker aggiuntivo, così partono già autenticati senza rifare il login.
+    Con fresh=True la copia viene rifatta: serve dopo un nuovo login, che
+    aggiorna solo il profilo principale.
     """
     worker_profile = CHROME_PROFILE.parent / f"{CHROME_PROFILE.name}_worker{worker_index}"
+    if fresh and worker_profile.exists():
+        shutil.rmtree(worker_profile, ignore_errors=True)
     if not worker_profile.exists():
         print(f"Clono il profilo Chrome per il worker {worker_index} (può volerci qualche minuto)...")
         shutil.copytree(
@@ -1364,10 +1482,14 @@ def clone_chrome_profile(worker_index):
     return worker_profile
 
 
-def build_driver(profile_dir, args):
+def build_driver(profile_dir, args, interactive=False):
+    """
+    interactive=True: finestra visibile e immagini attive anche se il bot
+    gira con --headless, per permettere un login manuale (captcha inclusi).
+    """
     options = Options()
 
-    if args.headless:
+    if args.headless and not interactive:
         options.add_argument("--headless=new")
         options.add_argument("--disable-gpu")
         options.add_argument("--window-size=1920,1080")
@@ -1378,7 +1500,8 @@ def build_driver(profile_dir, args):
         options.binary_location = "/usr/bin/chromium"
 
     options.add_argument(f"--user-data-dir={profile_dir}")
-    options.add_argument("--blink-settings=imagesEnabled=false")
+    if not interactive:
+        options.add_argument("--blink-settings=imagesEnabled=false")
 
     if sys.platform != "win32":
         service = Service("/usr/bin/chromedriver")
@@ -1386,6 +1509,9 @@ def build_driver(profile_dir, args):
         driver = webdriver.Chrome(options=options)
     else:
         driver = webdriver.Chrome(options=options)
+
+    if interactive:
+        return driver
 
     try:
         # Font e media non servono a estrarre il testo del post: li
@@ -1623,6 +1749,14 @@ def main():
             profile_dir = clone_chrome_profile(i)
             drivers.append(build_driver(profile_dir, args))
 
+        global LOGIN_RECOVERY_ENABLED
+        LOGIN_RECOVERY_ENABLED = ensure_display()
+        if not LOGIN_RECOVERY_ENABLED:
+            print(
+                "Nessuno schermo disponibile (DISPLAY assente): se Facebook chiede "
+                "il login riceverai solo l'avviso Telegram, senza finestra di login."
+            )
+
         groups_by_url = {g["url"]: g for g in GROUPS}
         intervals = {g["url"]: GROUP_CHECK_DEFAULT_INTERVAL for g in GROUPS}
         # coda di priorità (next_check_time, group_url): tutti i gruppi
@@ -1632,21 +1766,48 @@ def main():
         schedule = [(time.time(), g["url"]) for g in GROUPS]
         heapq.heapify(schedule)
 
-        stop_event = threading.Event()
-        threads = [
-            threading.Thread(
-                target=worker_loop,
-                args=(d, chats, alerted_posts, last_seen_ids, groups_by_url, intervals, schedule, args, stop_event),
-                daemon=True,
-            )
-            for d in drivers
-        ]
-        for t in threads:
-            t.start()
+        def start_workers(worker_drivers):
+            event = threading.Event()
+            started = [
+                threading.Thread(
+                    target=worker_loop,
+                    args=(d, chats, alerted_posts, last_seen_ids, groups_by_url, intervals, schedule, args, event),
+                    daemon=True,
+                )
+                for d in worker_drivers
+            ]
+            for t in started:
+                t.start()
+            return started, event
+
+        threads, stop_event = start_workers(drivers)
 
         # I comandi Telegram e il reload delle keyword restano sul thread
         # principale, indipendenti dalla frequenza di controllo dei gruppi.
         while True:
+            if LOGIN_REQUESTED.is_set():
+                # Ferma tutti i worker e chiude i loro Chrome: il profilo
+                # principale deve essere libero per la finestra di login.
+                stop_event.set()
+                for t in threads:
+                    t.join(timeout=60)
+                for d in drivers:
+                    try:
+                        d.quit()
+                    except Exception:
+                        pass
+                drivers = []
+
+                interactive_login(args, chats)
+
+                # Riparte nella modalità originale (headless, senza
+                # immagini); i profili dei worker vanno ricopiati perché il
+                # nuovo login è solo nel profilo principale.
+                drivers = [build_driver(CHROME_PROFILE, args)]
+                for i in range(1, worker_count):
+                    drivers.append(build_driver(clone_chrome_profile(i, fresh=True), args))
+                threads, stop_event = start_workers(drivers)
+
             try:
                 reload_keywords()
                 with STATE_LOCK:
