@@ -92,6 +92,21 @@ def load_telegram_token():
 
 TELEGRAM_BOT_TOKEN = load_telegram_token()
 
+
+def load_admin_chat_ids():
+    """
+    Chat a cui mandare gli avvisi di servizio (blocco Facebook, login
+    scaduto). Opzionale: [telegram] admin_chat_ids = 123,456 in secrets.ini.
+    Se assente, gli avvisi vanno a tutte le chat iscritte.
+    """
+    config = configparser.ConfigParser()
+    config.read("secrets.ini", encoding="utf-8")
+    raw = config.get("telegram", "admin_chat_ids", fallback="")
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+ADMIN_CHAT_IDS = load_admin_chat_ids()
+
 KEYWORDS = []  # parole chiave di default assegnate a chi si iscrive con /subscribe
 BAD_KEYWORDS = []  # parole che sopprimono l'alert, condivise da tutte le chat
 
@@ -1073,6 +1088,210 @@ def select_new_posts(driver):
 
 
 # ============================================================
+# RILEVAMENTO BLOCCO FACEBOOK / LOGIN SCADUTO
+# ============================================================
+
+FB_LOGIN_URL_HINTS = ("/login", "login.php", "/recover/")
+FB_CHECKPOINT_URL_HINTS = ("/checkpoint/",)
+FB_LOGIN_SELECTOR = 'input[name="pass"], form#login_form, form[action*="/login"]'
+
+# Testi cercati SOLO quando il feed non mostra nessun post: altrimenti un
+# post che contiene per caso "troppo velocemente" darebbe un falso allarme.
+FB_BLOCK_TEXT_HINTS = (
+    "temporaneamente bloccat",
+    "sei stato bloccato",
+    "troppo velocemente",
+    "troppo veloce",
+    "uso improprio di questa funzione",
+    "usato questa funzione in modo improprio",
+    "temporarily blocked",
+    "going too fast",
+    "too fast",
+    "misusing this feature",
+    "rate limit",
+)
+FB_LOGIN_TEXT_HINTS = (
+    "accedi a facebook",
+    "log in to facebook",
+    "log into facebook",
+    "password dimenticata",
+    "forgot password",
+    "sessione è scaduta",
+    "session expired",
+)
+FB_CHECKPOINT_TEXT_HINTS = (
+    "conferma la tua identità",
+    "confirm your identity",
+    "il tuo account è stato bloccato",
+    "your account has been locked",
+    "abbiamo sospeso il tuo account",
+)
+
+FB_PROBLEM_LABELS = {
+    "login": "🔑 Facebook chiede di nuovo il login",
+    "checkpoint": "🛂 Facebook chiede una verifica dell'account (checkpoint)",
+    "blocked": "🚫 Facebook ha bloccato temporaneamente il bot (troppa velocità)",
+    "empty": "❓ Facebook non mostra più nessun post (possibile blocco silenzioso)",
+}
+FB_PROBLEM_HELP = {
+    "login": "Riavvia il bot con --login (senza --headless) e rifai l'accesso.",
+    "checkpoint": "Apri Facebook dal browser del Raspberry e completa la verifica, poi riavvia con --login.",
+    "blocked": "Il bot rallenta da solo; se persiste aumenta GROUP_CHECK_MIN_INTERVAL o riduci --workers.",
+    "empty": "Potrebbe essere un blocco non dichiarato o un cambio della pagina: controlla lo screenshot.",
+}
+# Pausa di tutti i worker dopo un problema: insistere durante un blocco lo
+# allunga, e con il login scaduto ogni controllo è comunque inutile.
+FB_PROBLEM_PAUSE = {"login": 300, "checkpoint": 300, "blocked": 1800, "empty": 600}
+FB_PROBLEM_REMIND_INTERVAL = 3 * 3600  # ripete l'avviso se il problema persiste
+FB_EMPTY_FEED_THRESHOLD = max(6, len(GROUPS))  # controlli consecutivi senza post prima di allarmarsi
+
+FB_STATE_LOCK = threading.Lock()
+FB_STATE = {
+    "kind": None,          # problema in corso, o None
+    "since": 0.0,
+    "last_notify": 0.0,
+    "pause_until": 0.0,    # i worker non controllano gruppi prima di quest'ora
+    "empty_streak": 0,     # controlli consecutivi senza nessun post nel feed
+}
+
+
+def detect_facebook_problem(driver):
+    """
+    Ritorna (tipo, dettaglio) se la pagina corrente non è un feed utilizzabile
+    ("login", "checkpoint", "blocked", "empty"), altrimenti None.
+    """
+    try:
+        url = (driver.current_url or "").lower()
+    except Exception:
+        url = ""
+
+    if any(h in url for h in FB_CHECKPOINT_URL_HINTS):
+        return "checkpoint", url
+    if any(h in url for h in FB_LOGIN_URL_HINTS):
+        return "login", url
+
+    try:
+        has_post = bool(driver.find_elements(By.CSS_SELECTOR, POST_SELECTOR))
+    except Exception:
+        has_post = False
+
+    try:
+        has_login_form = bool(driver.find_elements(By.CSS_SELECTOR, FB_LOGIN_SELECTOR))
+    except Exception:
+        has_login_form = False
+
+    if has_login_form:
+        return "login", "modulo di login presente nella pagina"
+
+    if has_post:
+        return None
+
+    try:
+        page_text = driver.find_element(By.TAG_NAME, "body").text.lower()
+    except Exception:
+        page_text = ""
+
+    for kind, hints in (
+        ("checkpoint", FB_CHECKPOINT_TEXT_HINTS),
+        ("blocked", FB_BLOCK_TEXT_HINTS),
+        ("login", FB_LOGIN_TEXT_HINTS),
+    ):
+        for hint in hints:
+            if hint in page_text:
+                return kind, f'testo "{hint}" nella pagina'
+
+    # Nessun messaggio esplicito, ma nessun post: da solo non basta (un
+    # gruppo può caricare male una volta), lo diventa se si ripete.
+    with FB_STATE_LOCK:
+        FB_STATE["empty_streak"] += 1
+        streak = FB_STATE["empty_streak"]
+    if streak >= FB_EMPTY_FEED_THRESHOLD:
+        return "empty", f"{streak} controlli consecutivi senza post"
+    return None
+
+
+def fb_admin_chats(chats):
+    return ADMIN_CHAT_IDS or list(chats.keys())
+
+
+def send_telegram_photo(png_bytes, caption, chat_id):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    try:
+        response = requests.post(
+            url,
+            data={"chat_id": chat_id, "caption": caption[:1024]},
+            files={"photo": ("facebook.png", png_bytes, "image/png")},
+            timeout=30,
+        )
+        if response.status_code == 200:
+            print(f"  Screenshot Telegram inviato a {chat_id}.")
+            return True
+        print(f"  Errore invio foto Telegram ({chat_id}): {response.status_code} - {redact(response.text)}")
+    except Exception as e:
+        print("  Errore invio foto Telegram:", redact(e))
+    return False
+
+
+def report_facebook_problem(driver, kind, detail, group_name, chats):
+    now = time.time()
+    with FB_STATE_LOCK:
+        FB_STATE["pause_until"] = max(FB_STATE["pause_until"], now + FB_PROBLEM_PAUSE[kind])
+        same_problem = FB_STATE["kind"] == kind
+        if not same_problem:
+            FB_STATE["kind"] = kind
+            FB_STATE["since"] = now
+        elif now - FB_STATE["last_notify"] < FB_PROBLEM_REMIND_INTERVAL:
+            print(f"  [{group_name}] Problema Facebook ancora in corso ({kind}: {detail}), avviso già inviato.")
+            return
+        FB_STATE["last_notify"] = now
+        since = FB_STATE["since"]
+
+    pause_min = FB_PROBLEM_PAUSE[kind] // 60
+    print(f"  [{group_name}] PROBLEMA FACEBOOK: {kind} ({detail}). Pausa controlli {pause_min} min.")
+
+    text = (
+        f"{FB_PROBLEM_LABELS[kind]}\n\n"
+        f"Gruppo: {group_name}\n"
+        f"Dettaglio: {detail}\n"
+        f"Dal: {time.strftime('%d/%m %H:%M', time.localtime(since))}\n\n"
+        f"{FB_PROBLEM_HELP[kind]}\n"
+        f"Controlli sospesi per {pause_min} min, poi riprovo."
+    )
+
+    try:
+        screenshot = driver.get_screenshot_as_png()
+    except Exception:
+        screenshot = None
+
+    for chat_id in fb_admin_chats(chats):
+        if not (screenshot and send_telegram_photo(screenshot, text, chat_id)):
+            send_telegram_message(text, chat_id)
+
+
+def report_facebook_ok(chats):
+    """Chiamata quando un feed torna leggibile: azzera lo stato e avvisa se c'era un problema."""
+    with FB_STATE_LOCK:
+        FB_STATE["empty_streak"] = 0
+        kind = FB_STATE["kind"]
+        if kind is None:
+            return
+        since = FB_STATE["since"]
+        FB_STATE["kind"] = None
+        FB_STATE["last_notify"] = 0.0
+
+    minutes = int((time.time() - since) // 60)
+    text = f"✅ Facebook di nuovo raggiungibile, monitoraggio ripreso (problema \"{kind}\" durato ~{minutes} min)."
+    print(text)
+    for chat_id in fb_admin_chats(chats):
+        send_telegram_message(text, chat_id)
+
+
+def fb_paused():
+    with FB_STATE_LOCK:
+        return time.time() < FB_STATE["pause_until"]
+
+
+# ============================================================
 # MAIN
 # ============================================================
 
@@ -1218,6 +1437,15 @@ def check_group(driver, group, chats, alerted_posts, last_seen_ids):
             time.sleep(5)
             #select_new_posts(driver)
 
+            problem = detect_facebook_problem(driver)
+            if problem:
+                # inutile ritentare: login/blocco non si risolvono con un reload
+                report_facebook_problem(driver, *problem, group_name, chats)
+                return "blocked"
+
+            if driver.find_elements(By.CSS_SELECTOR, POST_SELECTOR):
+                report_facebook_ok(chats)
+
             top_post = get_top_post(driver, group_name, group_url)
             break
 
@@ -1284,7 +1512,7 @@ def reschedule_group(schedule, intervals, group_url, group_name, result, fixed_i
             print(f"  -> {group_name} attivo: prossimo controllo tra {interval:.0f}s")
         elif result == "same":
             interval = min(GROUP_CHECK_MAX_INTERVAL, interval * GROUP_CHECK_SLOWDOWN_FACTOR)
-        # "failed": lascia l'intervallo invariato, non è indicativo
+        # "failed"/"blocked": lascia l'intervallo invariato, non è indicativo
         # dell'attività del gruppo
 
         intervals[group_url] = interval
@@ -1293,6 +1521,12 @@ def reschedule_group(schedule, intervals, group_url, group_name, result, fixed_i
 
 def worker_loop(driver, chats, alerted_posts, last_seen_ids, groups_by_url, intervals, schedule, args, stop_event):
     while not stop_event.is_set():
+        if fb_paused():
+            # Facebook ha bloccato il bot o vuole il login: tutti i worker
+            # stanno fermi invece di insistere e peggiorare il blocco
+            time.sleep(1)
+            continue
+
         group_url = pop_due_group(schedule)
         if group_url is None:
             # nessun gruppo ancora dovuto: aspetta un attimo e riprova,
