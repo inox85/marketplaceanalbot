@@ -8,8 +8,10 @@ import shutil
 import base64
 import argparse
 import threading
+import html
 import unicodedata
 import configparser
+from difflib import SequenceMatcher
 from pathlib import Path
 import psutil
 
@@ -91,6 +93,21 @@ def load_telegram_token():
 
 TELEGRAM_BOT_TOKEN = load_telegram_token()
 
+
+def load_admin_chat_ids():
+    """
+    Chat a cui mandare gli avvisi di servizio (blocco Facebook, login
+    scaduto). Opzionale: [telegram] admin_chat_ids = 123,456 in secrets.ini.
+    Se assente, gli avvisi vanno a tutte le chat iscritte.
+    """
+    config = configparser.ConfigParser()
+    config.read("secrets.ini", encoding="utf-8")
+    raw = config.get("telegram", "admin_chat_ids", fallback="")
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+ADMIN_CHAT_IDS = load_admin_chat_ids()
+
 KEYWORDS = []  # parole chiave di default assegnate a chi si iscrive con /subscribe
 BAD_KEYWORDS = []  # parole che sopprimono l'alert, condivise da tutte le chat
 
@@ -162,24 +179,117 @@ def chiudi_chrome():
 
 
 
+ALERTED_RETENTION_DAYS = 60  # oltre questa età un post segnalato viene dimenticato
+TEXT_SIMILARITY_THRESHOLD = 0.85  # sopra questa somiglianza due testi sono "lo stesso annuncio"
+
+
+def _legacy_record(entry):
+    """
+    Converte una voce del vecchio formato ("<chat>|<gruppo> | <autore con
+    tempo relativo> | <descrizione>") in un record strutturato, così i post
+    già segnalati in passato restano riconosciuti anche col nuovo confronto.
+    """
+    chat_id, _, rest = entry.partition("|")
+    parts = rest.split(" | ")
+    group = parts[0] if parts else ""
+    if len(parts) >= 3:
+        meta = parse_header_meta(parts[1])
+        description = " | ".join(parts[2:])
+    else:
+        meta = parse_header_meta("")
+        description = " | ".join(parts[1:])
+    post = build_post(group, "", meta, description)
+    return make_alert_record(chat_id, post, ts=time.time())
+
+
+def make_alert_record(chat_id, post, ts=None):
+    return {
+        "chat_id": str(chat_id),
+        "group": post["group_name"],
+        "author": post["author"],
+        "published": post["published"],
+        "url": post["url"],
+        "text": post["norm_text"][:600],
+        "ts": ts or time.time(),
+    }
+
+
 def load_alerted_posts():
-    """Carica da disco gli ID dei post già segnalati in passato."""
+    """Carica da disco i post già segnalati (convertendo il vecchio formato)."""
+    records = []
     if ALERTED_POSTS_FILE.exists():
         try:
             with open(ALERTED_POSTS_FILE, "r", encoding="utf-8") as f:
-                return set(json.load(f))
+                data = json.load(f)
+            migrated = 0
+            for entry in data:
+                if isinstance(entry, str):
+                    records.append(_legacy_record(entry))
+                    migrated += 1
+                else:
+                    records.append(entry)
+            if migrated:
+                print(f"Convertiti {migrated} post segnalati dal vecchio formato.")
         except Exception as e:
             print("Impossibile leggere", ALERTED_POSTS_FILE, "->", e)
-    return set()
+
+    cutoff = time.time() - ALERTED_RETENTION_DAYS * 86400
+    return [r for r in records if r.get("ts", 0) >= cutoff]
 
 
 def save_alerted_posts(alerted_posts):
-    """Salva su disco l'insieme aggiornato dei post già segnalati."""
+    """Salva su disco l'elenco aggiornato dei post già segnalati."""
     try:
-        with open(ALERTED_POSTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(alerted_posts), f, ensure_ascii=False, indent=2)
+        tmp = ALERTED_POSTS_FILE.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(alerted_posts, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, ALERTED_POSTS_FILE)
     except Exception as e:
         print("Impossibile salvare", ALERTED_POSTS_FILE, "->", e)
+
+
+def texts_match(a, b):
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    # testo troncato ("Altro...") vs espanso, o post modificato aggiungendo
+    # una riga ("Assegnato", "Zona coop..."): uno contiene l'altro
+    if len(short) >= 30 and short in long_:
+        return True
+    matcher = SequenceMatcher(None, a, b, autojunk=False)
+    return (matcher.real_quick_ratio() >= TEXT_SIMILARITY_THRESHOLD
+            and matcher.quick_ratio() >= TEXT_SIMILARITY_THRESHOLD
+            and matcher.ratio() >= TEXT_SIMILARITY_THRESHOLD)
+
+
+def is_duplicate(record, previous):
+    """
+    Due segnalazioni sono lo stesso annuncio se coincide il link del post,
+    oppure stesso autore + stessa data di pubblicazione, oppure stesso
+    autore + testo molto simile (anche in un gruppo diverso: chi pubblica
+    lo stesso oggetto in più gruppi genera un solo avviso). Senza autore,
+    serve lo stesso gruppo e un testo molto simile.
+    """
+    if record["url"] and record["url"] == previous.get("url"):
+        return True
+
+    author = record["author"].lower()
+    same_author = bool(author) and author == (previous.get("author") or "").lower()
+
+    if same_author and record["published"] and record["published"] == previous.get("published"):
+        return True
+    if same_author or (not author and record["group"] == previous.get("group")):
+        return texts_match(record["text"], previous.get("text", ""))
+    return False
+
+
+def find_previous_alert(record, alerted_posts):
+    for previous in alerted_posts:
+        if previous.get("chat_id") == record["chat_id"] and is_duplicate(record, previous):
+            return previous
+    return None
 
 
 # ============================================================
@@ -259,8 +369,8 @@ UI_LABEL_SEGMENTS = {"segui", "messaggio", "iscriviti", "segui già"}
 # schema va scartato dalla descrizione.
 # ------------------------------------------------------------
 COMMENT_PREVIEW_RE = re.compile(
-    r"\d+(?:\s+\d+)?\s+(?:[A-ZÀÈÉÌÒÙ][\w'\-]*\s+){1,4}"
-    r"·\s*\d+\s*(?:min|h|g|ore|giorni|sett|mese|mesi|anno|anni)\b"
+    r"\d+(?:\s+\d+)?\s+(?:[A-ZÀÈÉÌÒÙ][\w'\-.]*\s+){1,4}"
+    r"·\s*\d+\s*(?:min(?:uti?)?|h|ore?|g|giorni|sett(?:imane)?|mese|mesi|anno|anni)\b"
 )
 
 
@@ -343,6 +453,109 @@ def extract_author(header):
     return header.strip()
 
 
+# ------------------------------------------------------------
+# Metadati nell'intestazione. Oggi Facebook non mescola più l'orario
+# carattere per carattere: l'header arriva come testo leggibile, tipo
+#   "Maria Pepe 2 minuti fa Venerdì 6 novembre 2026 alle ore 09:06"
+#   "Pannee Siriwong si trova a Caldine . circa un'ora fa"
+#   "Giuseppe Gubinelli Amministratore 3 ore fa"
+# Il tempo RELATIVO ("2 minuti fa") cambia ad ogni controllo: se resta
+# attaccato al nome, l'ID del post cambia ogni minuto e lo stesso
+# annuncio viene notificato più volte. La data ASSOLUTA invece è stabile
+# ed è un ottimo identificatore del post.
+# ------------------------------------------------------------
+_WEEKDAYS = r"(?:lunedì|martedì|mercoledì|giovedì|venerdì|sabato|domenica)"
+_MONTHS = (r"(?:gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|"
+           r"settembre|ottobre|novembre|dicembre)")
+
+ABS_DATE_RE = re.compile(
+    rf"{_WEEKDAYS}\s+\d{{1,2}}\s+{_MONTHS}\s+\d{{4}}(?:\s+alle\s+ore\s+\d{{1,2}}:\d{{2}})?",
+    re.IGNORECASE,
+)
+REL_TIME_RE = re.compile(
+    r"(?:circa\s+)?(?:\d+|un|una|un')\s*"
+    r"(?:secondi?|minut[oi]|or[ae]|giorn[oi]|settiman[ae]|mes[ei]|ann[oi])\s+fa\b"
+    r"|\b(?:adesso|proprio ora|ieri(?:\s+alle\s+ore\s+\d{1,2}:\d{2})?)\b"
+    rf"|\b\d{{1,2}}\s+{_MONTHS}(?:\s+\d{{4}})?(?:\s+alle\s+ore\s+\d{{1,2}}:\d{{2}})?"
+    r"|\b\d+\s*(?:min|h|g|sett)\b",
+    re.IGNORECASE,
+)
+LOCATION_RE = re.compile(r"\s+si trova (?:a|in|presso)\s+(.+?)\s*\.?\s*$", re.IGNORECASE)
+AUTHOR_BADGES_RE = re.compile(
+    r"\s+(?:Amministratore|Amministratrice|Moderatore|Moderatrice|"
+    r"Esperto del gruppo|Esperta del gruppo|Fan più attivo|Collaboratore|"
+    r"Nuovo membro|Membro principiante)\b.*$",
+    re.IGNORECASE,
+)
+
+
+def parse_header_meta(raw_author):
+    """
+    Separa dall'intestazione grezza: nome autore, luogo ("si trova a"),
+    tempo relativo ("2 ore fa", solo per mostrarlo nella notifica) e data
+    assoluta di pubblicazione (stabile, usata per riconoscere il post).
+    """
+    published = ""
+    abs_match = ABS_DATE_RE.search(raw_author)
+    if abs_match:
+        published = re.sub(r"\s+", " ", abs_match.group(0)).strip()
+
+    rel_match = REL_TIME_RE.search(raw_author)
+    rel_time = rel_match.group(0).strip() if rel_match else ""
+
+    cut = min([m.start() for m in (abs_match, rel_match) if m] or [len(raw_author)])
+
+    name = raw_author[:cut].strip(" .·")
+
+    location = ""
+    loc_match = LOCATION_RE.search(name)
+    if loc_match:
+        location = loc_match.group(1).strip(" .")
+        name = name[:loc_match.start()]
+
+    name = AUTHOR_BADGES_RE.sub("", name).strip(" .·")
+    return {"author": name, "location": location, "rel_time": rel_time, "published": published}
+
+
+# ------------------------------------------------------------
+# Rumore nel testo del post che non scrive l'autore: descrizioni
+# automatiche delle foto (che cambiano tra un controllo e l'altro, da
+# "Nessuna descrizione..." a "Potrebbe essere un'immagine..." appena
+# Facebook le calcola), etichette dell'interfaccia, contatori foto.
+# ------------------------------------------------------------
+ALT_TEXT_RE = re.compile(
+    r"(?:Potrebbe essere )?un'immagine raffigurante\s+([^.]*?)\s*(?:\.|(?=\s\d+\s*€)|(?=\s*Post condiviso)|$)"
+    r"|Potrebbe essere un'immagine\s*\.?"
+    r"|Nessuna descrizione della foto disponibile\.*",
+    re.IGNORECASE,
+)
+DISPLAY_NOISE_RE = re.compile(
+    r"\bPost condiviso\b|\bAltro\s*(?:\.\.\.|…)|(?<!\S)\+\d+(?!\S)|\bMessaggio\s*$",
+    re.IGNORECASE,
+)
+
+
+def split_text_and_photos(description):
+    """Ritorna (testo leggibile senza rumore, lista descrizioni foto)."""
+    photos = []
+    for m in ALT_TEXT_RE.finditer(description):
+        if m.group(1):
+            for p in re.split(r",\s*|\s+e\s+", m.group(1).replace("_", " ")):
+                p = p.strip(" ,.")
+                if p and p.lower() != "testo" and p not in photos:
+                    photos.append(p)
+    text = ALT_TEXT_RE.sub(" ", description)
+    text = DISPLAY_NOISE_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    return text, photos
+
+
+def normalize_for_compare(text):
+    text = text.lower().replace("_", " ")
+    text = re.sub(r"[^\w€]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def clean_description(body):
     """
     Ripulisce il contenuto vero del post (il "body") rimuovendo:
@@ -364,6 +577,9 @@ def clean_description(body):
         "Vedi altri commenti",
         "Mostra altri commenti",
         "Visualizza commenti precedenti",
+        "Rispondi come",
+        "Scrivi un commento",
+        "Scrivi una risposta",
     ]
     cut_positions = [body.find(m) for m in footer_markers if body.find(m) != -1]
 
@@ -380,13 +596,10 @@ def clean_description(body):
     return body if body else None
 
 
-def contains_keyword(text, keywords):
-    """Restituisce la parola chiave trovata (case-insensitive), oppure None."""
+def find_keywords(text, keywords):
+    """Restituisce tutte le parole chiave trovate nel testo (case-insensitive)."""
     text_lower = text.lower()
-    for keyword in keywords:
-        if keyword.lower() in text_lower:
-            return keyword
-    return None
+    return [k for k in keywords if k and k.lower() in text_lower]
 
 def contains_bad_keyword(text):
     """Restituisce la parola chiave trovata (case-insensitive), oppure None."""
@@ -458,7 +671,7 @@ def get_top_post(driver, group_name, group_url):
     text = clean_facebook_text(raw_text)
 
     header, body = split_header_and_body(text)
-    author = extract_author(header)
+    meta = parse_header_meta(extract_author(header))
 
     description = clean_description(body)
     if description is None:
@@ -466,18 +679,32 @@ def get_top_post(driver, group_name, group_url):
 
     post_url, hrefs = extract_post_url(container)
 
-    id_parts = [group_name]
-    if author:
-        id_parts.append(author)
-    id_parts.append(description)
-    post_id = " | ".join(id_parts)[:1000]
+    return build_post(group_name, group_url, meta, description, post_url, hrefs)
+
+
+def build_post(group_name, group_url, meta, description, post_url=None, hrefs=()):
+    display_text, photos = split_text_and_photos(description)
+    norm_text = normalize_for_compare(display_text) or normalize_for_compare(description)
+
+    # ID usato solo per capire se il post in cima è cambiato dall'ultimo
+    # controllo: niente tempi relativi, contatori o descrizioni foto, che
+    # cambiano anche quando il post è lo stesso.
+    post_id = " | ".join(
+        p for p in (group_name, meta["author"], meta["published"], norm_text[:300]) if p
+    )
 
     return {
         "id": post_id,
-        "author": author,
-        "text": description,
+        "author": meta["author"],
+        "location": meta["location"],
+        "rel_time": meta["rel_time"],
+        "published": meta["published"],
+        "text": description,          # testo completo, usato per le keyword
+        "display_text": display_text,  # testo pulito, mostrato nella notifica
+        "photos": photos,
+        "norm_text": norm_text,
         "url": post_url,
-        "hrefs": hrefs,
+        "hrefs": list(hrefs),
         "group_name": group_name,
         "group_url": group_url,
     }
@@ -791,23 +1018,119 @@ def check_group_graphql(driver, group, chats, alerted_posts, seen_ids, dump_dir=
 
 
 def send_telegram_message(text, chat_id):
+
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    data = {
+        "chat_id": chat_id,
+        "text": text,
+        # l'anteprima di un link Facebook è quasi sempre la pagina di login:
+        # occupa spazio senza aggiungere informazioni
+        "disable_web_page_preview": True,
+    }
+    if as_html:
+        data["parse_mode"] = "HTML"
     try:
-        response = requests.post(
-            url,
-            data={
-                "chat_id": chat_id,
-                "text": text,
-                "disable_web_page_preview": False,
-            },
-            timeout=10
-        )
+        response = requests.post(url, data=data, timeout=10)
+        if response.status_code == 400 and as_html:
+            # HTML rifiutato da Telegram: ripiega sul testo semplice
+            plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+            return send_telegram_message(plain, chat_id)
         if response.status_code != 200:
-            print(f"  Errore invio Telegram ({chat_id}): {response.status_code} - {response.text}")
+            print(f"  Errore invio Telegram ({chat_id}): {response.status_code} - {redact(response.text)}")
         else:
             print(f"  Messaggio Telegram inviato correttamente a {chat_id}.")
     except Exception as e:
-        print("  Errore invio Telegram:", e)
+        print("  Errore invio Telegram:", redact(e))
+
+
+def _esc(text):
+    return html.escape(text, quote=False)
+
+
+def _highlight(text, keywords):
+    """Escapa il testo per l'HTML di Telegram mettendo in grassetto le keyword."""
+    if not keywords:
+        return _esc(text)
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(keywords, key=len, reverse=True)), re.IGNORECASE)
+    out, last = [], 0
+    for m in pattern.finditer(text):
+        out.append(_esc(text[last:m.start()]))
+        out.append(f"<b>{_esc(m.group(0))}</b>")
+        last = m.end()
+    out.append(_esc(text[last:]))
+    return "".join(out)
+
+
+def keyword_snippet(text, keyword, before=50, after=110):
+    """Porzione di testo attorno alla prima occorrenza della keyword, tagliata su confini di parola."""
+    pos = text.lower().find(keyword.lower())
+    if pos == -1:
+        return None
+    start = max(0, pos - before)
+    end = min(len(text), pos + len(keyword) + after)
+    if start > 0:
+        space = text.find(" ", start, pos)
+        start = space + 1 if space != -1 else start
+    if end < len(text):
+        space = text.rfind(" ", pos + len(keyword), end)
+        end = space if space != -1 else end
+    snippet = text[start:end].strip()
+    return ("…" if start > 0 else "") + snippet + ("…" if end < len(text) else "")
+
+
+TEXT_IN_MESSAGE_MAX = 700
+
+
+def build_alert_message(post, keywords):
+    """
+    La prima riga è quella che compare nell'anteprima della notifica sul
+    telefono: ci mettiamo subito la frase in cui compare la parola chiave,
+    così si capisce di che annuncio si tratta senza aprire la chat.
+    """
+    text = post["display_text"] or post["text"]
+    photos_text = ", ".join(post["photos"])
+
+    snippet, from_photo = None, False
+    for k in keywords:
+        snippet = keyword_snippet(text, k)
+        if snippet:
+            break
+    if not snippet:
+        for k in keywords:
+            snippet = keyword_snippet(photos_text, k)
+            if snippet:
+                from_photo = True
+                break
+    if not snippet:
+        snippet = text[:150] + ("…" if len(text) > 150 else "")
+
+    kw_label = ", ".join(_esc(k) for k in keywords)
+    first_line = f"🔔 <b>{kw_label}</b>: {'📷 ' if from_photo else ''}«{_highlight(snippet, keywords)}»"
+
+    details = []
+    if post["author"]:
+        details.append(f"👤 {_esc(post['author'])}")
+    if post["location"]:
+        details.append(f"📍 {_esc(post['location'])}")
+    if post["rel_time"]:
+        details.append(f"🕒 {_esc(post['rel_time'])}")
+
+    lines = [first_line]
+    if details:
+        lines.append(" · ".join(details))
+    lines.append(f"👥 {_esc(post['group_name'])}")
+
+    body = text if len(text) <= TEXT_IN_MESSAGE_MAX else text[:TEXT_IN_MESSAGE_MAX].rsplit(" ", 1)[0] + "…"
+    if body and body != snippet.strip("…"):
+        lines += ["", _highlight(body, keywords)]
+    if photos_text:
+        lines.append(f"📷 Foto: {_highlight(photos_text[:200], keywords)}")
+
+    link = post["url"] or post["group_url"]
+    if link:
+        label = "Apri il post" if post["url"] else "Apri il gruppo"
+        lines += ["", f'🔗 <a href="{html.escape(link, quote=True)}">{label}</a>']
+    return "\n".join(lines)
 
 
 def process_top_post(top_post, alerted_posts, chats):
@@ -823,47 +1146,32 @@ def process_top_post(top_post, alerted_posts, chats):
     matched = False
 
     for chat_id, chat_data in chats.items():
-        keyword = contains_keyword(top_post["text"], chat_data.get("keywords", []))
-        if not keyword:
+        keywords = find_keywords(top_post["text"], chat_data.get("keywords", []))
+        if not keywords:
             continue
 
-        alert_key = f"{chat_id}|{top_post['id']}"
-        if alert_key in alerted_posts:
+        record = make_alert_record(chat_id, top_post)
+        previous = find_previous_alert(record, alerted_posts)
+        if previous:
+            print(f"  Già segnalato a {chat_id} (gruppo {previous.get('group')!r}): salto.")
             continue
 
-        alerted_posts.add(alert_key)
+        alerted_posts.append(record)
         save_alerted_posts(alerted_posts)
         matched = True
 
+        message = build_alert_message(top_post, keywords)
         print()
         print("=" * 60)
-        print(f"🚨 {str(keyword).upper()} 🚨")
         print("Chat:", chat_id)
-        print("Gruppo:", top_post["group_name"])
-        print("Parola:", keyword)
-        if top_post["author"]:
-            print("Autore:", top_post["author"])
-        print("-" * 60)
-        print(top_post["text"][:1000])
+        print(html.unescape(re.sub(r"<[^>]+>", "", message)))
         print("=" * 60)
         print()
 
-        message_lines = [
-            f"🚨 TROVATO: {str(keyword).upper()} 🚨",
-            f"Gruppo: {top_post['group_name']}",
-            f"Parola: {keyword}",
-        ]
-        if top_post["author"]:
-            message_lines.append(f"Autore: {top_post['author']}")
-        message_lines.append("")
-        message_lines.append(top_post["text"][:1000])
-        message_lines.append("")
-        message_lines.append(top_post["url"] or top_post["group_url"])
-
-        send_telegram_message("\n".join(message_lines), chat_id)
+        send_telegram_message(message, chat_id, as_html=True)
 
     if not matched:
-        print("Nessuna keyword trovata!")
+        print("Nessun nuovo annuncio da segnalare.")
 
     return matched
 
@@ -975,9 +1283,9 @@ def register_telegram_commands():
     try:
         response = requests.post(url, json={"commands": TELEGRAM_COMMANDS}, timeout=10)
         if response.status_code != 200:
-            print(f"  Errore registrazione comandi Telegram: {response.status_code} - {response.text}")
+            print(f"  Errore registrazione comandi Telegram: {response.status_code} - {redact(response.text)}")
     except Exception as e:
-        print("  Errore registrazione comandi Telegram:", e)
+        print("  Errore registrazione comandi Telegram:", redact(e))
 
 
 def get_telegram_updates(offset):
@@ -990,7 +1298,7 @@ def get_telegram_updates(offset):
         response.raise_for_status()
         return response.json().get("result", [])
     except Exception as e:
-        print("  Errore lettura comandi Telegram:", e)
+        print("  Errore lettura comandi Telegram:", redact(e))
         return []
 
 
@@ -1092,6 +1400,324 @@ def select_new_posts(driver):
 
 
 # ============================================================
+# RILEVAMENTO BLOCCO FACEBOOK / LOGIN SCADUTO
+# ============================================================
+
+FB_LOGIN_URL_HINTS = ("/login", "login.php", "/recover/")
+FB_CHECKPOINT_URL_HINTS = ("/checkpoint/", "two_step_verification")
+FB_LOGIN_SELECTOR = 'input[name="pass"], form#login_form, form[action*="/login"]'
+
+# Testi cercati SOLO quando il feed non mostra nessun post: altrimenti un
+# post che contiene per caso "troppo velocemente" darebbe un falso allarme.
+FB_BLOCK_TEXT_HINTS = (
+    "temporaneamente bloccat",
+    "sei stato bloccato",
+    "troppo velocemente",
+    "troppo veloce",
+    "uso improprio di questa funzione",
+    "usato questa funzione in modo improprio",
+    "temporarily blocked",
+    "going too fast",
+    "too fast",
+    "misusing this feature",
+    "rate limit",
+)
+FB_LOGIN_TEXT_HINTS = (
+    "accedi a facebook",
+    "log in to facebook",
+    "log into facebook",
+    "password dimenticata",
+    "forgot password",
+    "sessione è scaduta",
+    "session expired",
+)
+FB_CHECKPOINT_TEXT_HINTS = (
+    "conferma la tua identità",
+    "confirm your identity",
+    "il tuo account è stato bloccato",
+    "your account has been locked",
+    "abbiamo sospeso il tuo account",
+)
+
+FB_PROBLEM_LABELS = {
+    "login": "🔑 Facebook chiede di nuovo il login",
+    "checkpoint": "🛂 Facebook chiede una verifica dell'account (checkpoint)",
+    "blocked": "🚫 Facebook ha bloccato temporaneamente il bot (troppa velocità)",
+    "empty": "❓ Facebook non mostra più nessun post (possibile blocco silenzioso)",
+}
+FB_PROBLEM_HELP = {
+    "login": "Riavvia il bot con --login (senza --headless) e rifai l'accesso.",
+    "checkpoint": "Apri Facebook dal browser del Raspberry e completa la verifica, poi riavvia con --login.",
+    "blocked": "Il bot rallenta da solo; se persiste aumenta GROUP_CHECK_MIN_INTERVAL o riduci --workers.",
+    "empty": "Potrebbe essere un blocco non dichiarato o un cambio della pagina: controlla lo screenshot.",
+}
+# Pausa di tutti i worker dopo un problema: insistere durante un blocco lo
+# allunga, e con il login scaduto ogni controllo è comunque inutile.
+FB_PROBLEM_PAUSE = {"login": 300, "checkpoint": 300, "blocked": 1800, "empty": 600}
+FB_PROBLEM_REMIND_INTERVAL = 3 * 3600  # ripete l'avviso se il problema persiste
+FB_EMPTY_FEED_THRESHOLD = max(6, len(GROUPS))  # controlli consecutivi senza post prima di allarmarsi
+
+FB_STATE_LOCK = threading.Lock()
+FB_STATE = {
+    "kind": None,          # problema in corso, o None
+    "since": 0.0,
+    "last_notify": 0.0,
+    "pause_until": 0.0,    # i worker non controllano gruppi prima di quest'ora
+    "empty_streak": 0,     # controlli consecutivi senza nessun post nel feed
+}
+
+
+def detect_facebook_problem(driver):
+    """
+    Ritorna (tipo, dettaglio) se la pagina corrente non è un feed utilizzabile
+    ("login", "checkpoint", "blocked", "empty"), altrimenti None.
+    """
+    try:
+        url = (driver.current_url or "").lower()
+    except Exception:
+        url = ""
+
+    if any(h in url for h in FB_CHECKPOINT_URL_HINTS):
+        return "checkpoint", url
+    if any(h in url for h in FB_LOGIN_URL_HINTS):
+        return "login", url
+
+    try:
+        has_post = bool(driver.find_elements(By.CSS_SELECTOR, POST_SELECTOR))
+    except Exception:
+        has_post = False
+
+    try:
+        has_login_form = bool(driver.find_elements(By.CSS_SELECTOR, FB_LOGIN_SELECTOR))
+    except Exception:
+        has_login_form = False
+
+    if has_login_form:
+        return "login", "modulo di login presente nella pagina"
+
+    if has_post:
+        return None
+
+    try:
+        page_text = driver.find_element(By.TAG_NAME, "body").text.lower()
+    except Exception:
+        page_text = ""
+
+    for kind, hints in (
+        ("checkpoint", FB_CHECKPOINT_TEXT_HINTS),
+        ("blocked", FB_BLOCK_TEXT_HINTS),
+        ("login", FB_LOGIN_TEXT_HINTS),
+    ):
+        for hint in hints:
+            if hint in page_text:
+                return kind, f'testo "{hint}" nella pagina'
+
+    # Nessun messaggio esplicito, ma nessun post: da solo non basta (un
+    # gruppo può caricare male una volta), lo diventa se si ripete.
+    with FB_STATE_LOCK:
+        FB_STATE["empty_streak"] += 1
+        streak = FB_STATE["empty_streak"]
+    if streak >= FB_EMPTY_FEED_THRESHOLD:
+        return "empty", f"{streak} controlli consecutivi senza post"
+    return None
+
+
+def fb_admin_chats(chats):
+    return ADMIN_CHAT_IDS or list(chats.keys())
+
+
+def send_telegram_photo(png_bytes, caption, chat_id):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    try:
+        response = requests.post(
+            url,
+            data={"chat_id": chat_id, "caption": caption[:1024]},
+            files={"photo": ("facebook.png", png_bytes, "image/png")},
+            timeout=30,
+        )
+        if response.status_code == 200:
+            print(f"  Screenshot Telegram inviato a {chat_id}.")
+            return True
+        print(f"  Errore invio foto Telegram ({chat_id}): {response.status_code} - {redact(response.text)}")
+    except Exception as e:
+        print("  Errore invio foto Telegram:", redact(e))
+    return False
+
+
+def report_facebook_problem(driver, kind, detail, group_name, chats):
+    now = time.time()
+    interactive = kind in LOGIN_KINDS and LOGIN_RECOVERY_ENABLED
+    if interactive:
+        # il thread principale fermerà i worker e aprirà Chrome con finestra
+        LOGIN_REQUESTED.set()
+    with FB_STATE_LOCK:
+        FB_STATE["pause_until"] = max(FB_STATE["pause_until"], now + FB_PROBLEM_PAUSE[kind])
+        same_problem = FB_STATE["kind"] == kind
+        if not same_problem:
+            FB_STATE["kind"] = kind
+            FB_STATE["since"] = now
+        elif now - FB_STATE["last_notify"] < FB_PROBLEM_REMIND_INTERVAL:
+            print(f"  [{group_name}] Problema Facebook ancora in corso ({kind}: {detail}), avviso già inviato.")
+            return
+        FB_STATE["last_notify"] = now
+        since = FB_STATE["since"]
+
+    pause_min = FB_PROBLEM_PAUSE[kind] // 60
+    print(f"  [{group_name}] PROBLEMA FACEBOOK: {kind} ({detail}). Pausa controlli {pause_min} min.")
+
+    if interactive:
+        action = (
+            "Apro Chrome con finestra (e immagini attive) sullo schermo del "
+            "Raspberry: fai il login lì (anche via VNC). Il monitoraggio "
+            "riprende da solo appena rilevo l'accesso."
+        )
+    else:
+        action = (
+            f"{FB_PROBLEM_HELP[kind]}\n"
+            f"Controlli sospesi per {pause_min} min, poi riprovo."
+        )
+
+    text = (
+        f"{FB_PROBLEM_LABELS[kind]}\n\n"
+        f"Gruppo: {group_name}\n"
+        f"Dettaglio: {detail}\n"
+        f"Dal: {time.strftime('%d/%m %H:%M', time.localtime(since))}\n\n"
+        f"{action}"
+    )
+
+    try:
+        screenshot = driver.get_screenshot_as_png()
+    except Exception:
+        screenshot = None
+
+    for chat_id in fb_admin_chats(chats):
+        if not (screenshot and send_telegram_photo(screenshot, text, chat_id)):
+            send_telegram_message(text, chat_id)
+
+
+def report_facebook_ok(chats):
+    """Chiamata quando un feed torna leggibile: azzera lo stato e avvisa se c'era un problema."""
+    with FB_STATE_LOCK:
+        FB_STATE["empty_streak"] = 0
+        kind = FB_STATE["kind"]
+        if kind is None:
+            return
+        since = FB_STATE["since"]
+        FB_STATE["kind"] = None
+        FB_STATE["last_notify"] = 0.0
+
+    minutes = int((time.time() - since) // 60)
+    text = f"✅ Facebook di nuovo raggiungibile, monitoraggio ripreso (problema \"{kind}\" durato ~{minutes} min)."
+    print(text)
+    for chat_id in fb_admin_chats(chats):
+        send_telegram_message(text, chat_id)
+
+
+def fb_paused():
+    with FB_STATE_LOCK:
+        return time.time() < FB_STATE["pause_until"]
+
+
+# ============================================================
+# LOGIN INTERATTIVO DI RECUPERO
+# ============================================================
+
+LOGIN_KINDS = ("login", "checkpoint")
+LOGIN_REQUESTED = threading.Event()  # alzato da un worker, gestito dal thread principale
+LOGIN_RECOVERY_ENABLED = False       # impostato in main() se c'è uno schermo su cui aprire Chrome
+LOGIN_POLL_INTERVAL = 5              # secondi tra un controllo e l'altro dell'avvenuto login
+
+
+def ensure_display():
+    """
+    Chrome con finestra ha bisogno di uno schermo. Lanciato via SSH/systemd
+    sul Raspberry DISPLAY di solito manca: se la sessione grafica locale
+    esiste (:0) la usiamo, così la finestra compare sul monitor / in VNC.
+    """
+    if sys.platform in ("win32", "darwin"):
+        return True
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    if Path("/tmp/.X11-unix/X0").exists():
+        os.environ["DISPLAY"] = ":0"
+        return True
+    return False
+
+
+def facebook_logged_in(driver):
+    """Login completato: cookie di sessione presente e nessuna pagina di login/verifica aperta."""
+    url = (driver.current_url or "").lower()
+    if any(h in url for h in FB_LOGIN_URL_HINTS + FB_CHECKPOINT_URL_HINTS):
+        return False
+    if driver.find_elements(By.CSS_SELECTOR, FB_LOGIN_SELECTOR):
+        return False
+    return any(c.get("name") == "c_user" for c in driver.get_cookies())
+
+
+def interactive_login(args, chats):
+    """
+    Apre Chrome sul profilo principale con finestra e immagini (servono
+    per eventuali captcha/verifiche), aspetta che l'utente faccia il login
+    e chiude la finestra. Nel frattempo continua a rispondere ai comandi
+    Telegram e ricorda il login in sospeso ogni FB_PROBLEM_REMIND_INTERVAL.
+    """
+    print("\n=== LOGIN FACEBOOK RICHIESTO: apro Chrome con finestra, attendo l'accesso... ===")
+    driver = None
+    last_remind = time.time()
+    try:
+        while True:
+            try:
+                if driver is None:
+                    driver = build_driver(CHROME_PROFILE, args, interactive=True)
+                    driver.get("https://www.facebook.com/")
+                if facebook_logged_in(driver):
+                    break
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                # tipicamente la finestra chiusa a mano: la riapriamo
+                print(f"Finestra di login non raggiungibile ({type(e).__name__}: {e}), la riapro.")
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                driver = None
+                # se Chrome non riesce proprio a partire non riproviamo a raffica
+                time.sleep(LOGIN_POLL_INTERVAL * 6)
+
+            try:
+                with STATE_LOCK:
+                    process_telegram_commands(chats)
+            except Exception as e:
+                print(f"Errore nei comandi Telegram durante l'attesa del login: {e}")
+
+            if time.time() - last_remind >= FB_PROBLEM_REMIND_INTERVAL:
+                last_remind = time.time()
+                for chat_id in fb_admin_chats(chats):
+                    send_telegram_message(
+                        "⏳ Sto ancora aspettando il login a Facebook nella finestra "
+                        "Chrome aperta sul Raspberry. Il monitoraggio è fermo.",
+                        chat_id,
+                    )
+
+            time.sleep(LOGIN_POLL_INTERVAL)
+
+        print("Login rilevato, riavvio il monitoraggio.")
+        time.sleep(3)  # lascia a Chrome il tempo di scrivere i cookie su disco
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+
+    with FB_STATE_LOCK:
+        FB_STATE["pause_until"] = 0.0
+        FB_STATE["empty_streak"] = 0
+    LOGIN_REQUESTED.clear()
+
+
+# ============================================================
 # MAIN
 # ============================================================
 
@@ -1152,29 +1778,46 @@ def parse_args():
         help=(
             "Solo con --source graphql: salva in DIR i JSON grezzi ricevuti, "
             "per ispezionarli se l'estrazione non trova post."
+
         ),
     )
     return parser.parse_args()
 
 
-def clone_chrome_profile(worker_index):
+def clone_chrome_profile(worker_index, fresh=False):
     """
     Ogni istanza Chrome ha bisogno del proprio --user-data-dir: due processi
     non possono condividere la stessa cartella profilo. Duplichiamo quindi il
     profilo principale (già loggato su Facebook) una volta sola per ciascun
     worker aggiuntivo, così partono già autenticati senza rifare il login.
+    Con fresh=True la copia viene rifatta: serve dopo un nuovo login, che
+    aggiorna solo il profilo principale.
     """
     worker_profile = CHROME_PROFILE.parent / f"{CHROME_PROFILE.name}_worker{worker_index}"
+    if fresh and worker_profile.exists():
+        shutil.rmtree(worker_profile, ignore_errors=True)
     if not worker_profile.exists():
         print(f"Clono il profilo Chrome per il worker {worker_index} (può volerci qualche minuto)...")
-        shutil.copytree(CHROME_PROFILE, worker_profile)
+        shutil.copytree(
+                CHROME_PROFILE,
+                worker_profile,
+                ignore=shutil.ignore_patterns(
+                    "SingletonSocket",
+                    "SingletonCookie",
+                    "SingletonLock"
+                )
+                )
     return worker_profile
 
 
-def build_driver(profile_dir, args):
+def build_driver(profile_dir, args, interactive=False):
+    """
+    interactive=True: finestra visibile e immagini attive anche se il bot
+    gira con --headless, per permettere un login manuale (captcha inclusi).
+    """
     options = Options()
 
-    if args.headless:
+    if args.headless and not interactive:
         options.add_argument("--headless=new")
         options.add_argument("--disable-gpu")
         options.add_argument("--window-size=1920,1080")
@@ -1185,7 +1828,8 @@ def build_driver(profile_dir, args):
         options.binary_location = "/usr/bin/chromium"
 
     options.add_argument(f"--user-data-dir={profile_dir}")
-    options.add_argument("--blink-settings=imagesEnabled=false")
+    if not interactive:
+        options.add_argument("--blink-settings=imagesEnabled=false")
 
     if args.source == "graphql":
         # abilita il log di rete di Chrome: serve a trovare le risposte
@@ -1194,9 +1838,13 @@ def build_driver(profile_dir, args):
 
     if sys.platform != "win32":
         service = Service("/usr/bin/chromedriver")
-        driver = webdriver.Chrome(service=service, options=options)
+        #driver = webdriver.Chrome(service=service, options=options)
+        driver = webdriver.Chrome(options=options)
     else:
         driver = webdriver.Chrome(options=options)
+
+    if interactive:
+        return driver
 
     try:
         # Font e media non servono a estrarre il testo del post: li
@@ -1247,6 +1895,15 @@ def check_group(driver, group, chats, alerted_posts, last_seen_ids):
             # piccola pausa casuale, non per aspettare il caricamento ma per stealth
             time.sleep(5)
             #select_new_posts(driver)
+
+            problem = detect_facebook_problem(driver)
+            if problem:
+                # inutile ritentare: login/blocco non si risolvono con un reload
+                report_facebook_problem(driver, *problem, group_name, chats)
+                return "blocked"
+
+            if driver.find_elements(By.CSS_SELECTOR, POST_SELECTOR):
+                report_facebook_ok(chats)
 
             top_post = get_top_post(driver, group_name, group_url)
             break
@@ -1314,7 +1971,7 @@ def reschedule_group(schedule, intervals, group_url, group_name, result, fixed_i
             print(f"  -> {group_name} attivo: prossimo controllo tra {interval:.0f}s")
         elif result == "same":
             interval = min(GROUP_CHECK_MAX_INTERVAL, interval * GROUP_CHECK_SLOWDOWN_FACTOR)
-        # "failed": lascia l'intervallo invariato, non è indicativo
+        # "failed"/"blocked": lascia l'intervallo invariato, non è indicativo
         # dell'attività del gruppo
 
         intervals[group_url] = interval
@@ -1323,6 +1980,12 @@ def reschedule_group(schedule, intervals, group_url, group_name, result, fixed_i
 
 def worker_loop(driver, chats, alerted_posts, last_seen_ids, groups_by_url, intervals, schedule, args, stop_event):
     while not stop_event.is_set():
+        if fb_paused():
+            # Facebook ha bloccato il bot o vuole il login: tutti i worker
+            # stanno fermi invece di insistere e peggiorare il blocco
+            time.sleep(1)
+            continue
+
         group_url = pop_due_group(schedule)
         if group_url is None:
             # nessun gruppo ancora dovuto: aspetta un attimo e riprova,
@@ -1366,6 +2029,8 @@ def main():
             "per il primo login, poi torna a usare --headless."
         )
 
+    
+
     disattivati = len(ALL_GROUPS) - len(GROUPS)
     if disattivati:
         print(f"Gruppi disattivati (attivo=false), esclusi dal monitoraggio: {disattivati}")
@@ -1394,14 +2059,16 @@ def main():
     try:
         first_group = GROUPS[0]
         print(f"\nApro il primo gruppo ({first_group['name']})...")
+        
         driver.get(build_group_url(first_group["url"]))
+
         time.sleep(5)
         #select_new_posts(driver)
 
-        if not args.headless:
+        if args.login:
             print()
-            print("Se necessario, effettua il login a Facebook.")
-            time.sleep(10)
+            input("Se necessario, effettua il login a Facebook!")
+
 
         print()
         if args.fixed_interval:
@@ -1423,6 +2090,14 @@ def main():
             profile_dir = clone_chrome_profile(i)
             drivers.append(build_driver(profile_dir, args))
 
+        global LOGIN_RECOVERY_ENABLED
+        LOGIN_RECOVERY_ENABLED = ensure_display()
+        if not LOGIN_RECOVERY_ENABLED:
+            print(
+                "Nessuno schermo disponibile (DISPLAY assente): se Facebook chiede "
+                "il login riceverai solo l'avviso Telegram, senza finestra di login."
+            )
+
         groups_by_url = {g["url"]: g for g in GROUPS}
         intervals = {g["url"]: GROUP_CHECK_DEFAULT_INTERVAL for g in GROUPS}
         # coda di priorità (next_check_time, group_url): tutti i gruppi
@@ -1432,21 +2107,48 @@ def main():
         schedule = [(time.time(), g["url"]) for g in GROUPS]
         heapq.heapify(schedule)
 
-        stop_event = threading.Event()
-        threads = [
-            threading.Thread(
-                target=worker_loop,
-                args=(d, chats, alerted_posts, last_seen_ids, groups_by_url, intervals, schedule, args, stop_event),
-                daemon=True,
-            )
-            for d in drivers
-        ]
-        for t in threads:
-            t.start()
+        def start_workers(worker_drivers):
+            event = threading.Event()
+            started = [
+                threading.Thread(
+                    target=worker_loop,
+                    args=(d, chats, alerted_posts, last_seen_ids, groups_by_url, intervals, schedule, args, event),
+                    daemon=True,
+                )
+                for d in worker_drivers
+            ]
+            for t in started:
+                t.start()
+            return started, event
+
+        threads, stop_event = start_workers(drivers)
 
         # I comandi Telegram e il reload delle keyword restano sul thread
         # principale, indipendenti dalla frequenza di controllo dei gruppi.
         while True:
+            if LOGIN_REQUESTED.is_set():
+                # Ferma tutti i worker e chiude i loro Chrome: il profilo
+                # principale deve essere libero per la finestra di login.
+                stop_event.set()
+                for t in threads:
+                    t.join(timeout=60)
+                for d in drivers:
+                    try:
+                        d.quit()
+                    except Exception:
+                        pass
+                drivers = []
+
+                interactive_login(args, chats)
+
+                # Riparte nella modalità originale (headless, senza
+                # immagini); i profili dei worker vanno ricopiati perché il
+                # nuovo login è solo nel profilo principale.
+                drivers = [build_driver(CHROME_PROFILE, args)]
+                for i in range(1, worker_count):
+                    drivers.append(build_driver(clone_chrome_profile(i, fresh=True), args))
+                threads, stop_event = start_workers(drivers)
+
             try:
                 reload_keywords()
                 with STATE_LOCK:
