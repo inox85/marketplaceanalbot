@@ -5,6 +5,7 @@ import re
 import json
 import heapq
 import shutil
+import base64
 import argparse
 import threading
 import unicodedata
@@ -128,6 +129,14 @@ SCHEDULE_LOCK = threading.Lock()
 STATE_LOCK = threading.Lock()
 
 POST_SELECTOR = 'div[aria-posinset="1"]'
+
+# Modalità --source graphql: i post vengono letti dalle risposte JSON che
+# Facebook invia al browser (endpoint /api/graphql/ e blob JSON incorporati
+# nell'HTML) invece che dal testo renderizzato nel DOM.
+GRAPHQL_URL_HINT = "/api/graphql"
+GRAPHQL_WAIT_TIMEOUT = 10        # secondi massimi di attesa delle risposte dopo il caricamento
+GRAPHQL_POLL_INTERVAL = 1        # secondi tra una lettura del log di rete e la successiva
+GRAPHQL_MAX_POST_AGE = 2 * 3600  # post più vecchi (se la data è nota) vengono segnati come visti senza alert
 
 CHROME_PROFILE = Path.cwd() / "chrome_profile"
 
@@ -474,6 +483,313 @@ def get_top_post(driver, group_name, group_url):
     }
 
 
+# ============================================================
+# MODALITA' GRAPHQL (--source graphql)
+# ============================================================
+# Invece di leggere il testo del post dal DOM (e ripulirlo da rumore e
+# caratteri mescolati), leggiamo i JSON che Facebook invia al browser:
+# le risposte di /api/graphql/ (lette via CDP dal log di rete) e i blob
+# JSON incorporati nell'HTML della pagina. Da lì si ottengono ID reale,
+# testo pulito, autore e data di creazione. Il formato è interno a
+# Facebook e non documentato: l'estrazione in _collect_posts() è
+# euristica. Se non trova post, usare --graphql-dump per salvare i JSON
+# grezzi e adattare la funzione a quello che arriva davvero.
+
+GROUP_POST_URL_RE = re.compile(r'https://(?:www\.)?facebook\.com/groups/[^/\s"]+/(?:posts|permalink)/\d+')
+POST_ID_FROM_URL_RE = re.compile(r'/(?:posts|permalink)/(\d+)')
+EMBEDDED_JSON_RE = re.compile(r'<script type="application/json"[^>]*>(.*?)</script>', re.DOTALL)
+
+
+def parse_json_payloads(body):
+    """Un body può essere un solo JSON, avere il prefisso 'for (;;);' o contenere un JSON per riga."""
+    body = body.strip()
+    if body.startswith("for (;;);"):
+        body = body[len("for (;;);"):]
+    try:
+        return [json.loads(body)]
+    except ValueError:
+        pass
+    payloads = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            payloads.append(json.loads(line))
+        except ValueError:
+            continue
+    return payloads
+
+
+def dump_graphql_body(dump_dir, group_name, kind, body):
+    """Salva un body grezzo su disco (solo con --graphql-dump), per ispezionarlo a mano."""
+    if not dump_dir:
+        return
+    try:
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        slug = re.sub(r"\W+", "_", group_name)[:40]
+        path = dump_dir / f"{time.strftime('%Y%m%d_%H%M%S')}_{slug}_{kind}_{time.time_ns()}.json"
+        path.write_text(body, encoding="utf-8")
+    except Exception as e:
+        print("Impossibile salvare il dump GraphQL:", e)
+
+
+def drain_network_log(driver):
+    """Svuota il log di rete accumulato (es. durante la pagina precedente)."""
+    try:
+        driver.get_log("performance")
+    except Exception:
+        pass
+
+
+def read_graphql_bodies(driver, pending):
+    """
+    Legge dal log di rete le nuove risposte /api/graphql/ e ne recupera il
+    corpo via CDP. Se un corpo non è ancora disponibile (risposta in corso)
+    l'ID richiesta resta in `pending` e viene ritentato alla lettura
+    successiva.
+    """
+    try:
+        entries = driver.get_log("performance")
+    except Exception as e:
+        print(f"  Impossibile leggere il log di rete (la modalità graphql richiede il logging 'performance'): {e}")
+        entries = []
+
+    for entry in entries:
+        try:
+            message = json.loads(entry["message"])["message"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if message.get("method") != "Network.responseReceived":
+            continue
+        params = message.get("params", {})
+        if GRAPHQL_URL_HINT in params.get("response", {}).get("url", ""):
+            pending.append(params.get("requestId"))
+
+    bodies = []
+    still_pending = []
+    for request_id in pending:
+        try:
+            result = driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": request_id})
+        except Exception:
+            still_pending.append(request_id)
+            continue
+        body = result.get("body") or ""
+        if result.get("base64Encoded"):
+            try:
+                body = base64.b64decode(body).decode("utf-8", "replace")
+            except Exception:
+                continue
+        bodies.append(body)
+    pending[:] = still_pending
+    return bodies
+
+
+def read_embedded_payloads(driver, group_name, dump_dir):
+    """JSON incorporati nell'HTML: spesso contengono già i primi post del feed."""
+    payloads = []
+    try:
+        html = driver.page_source
+    except Exception:
+        return payloads
+    for match in EMBEDDED_JSON_RE.finditer(html):
+        chunk = match.group(1)
+        if '"message"' not in chunk:
+            continue
+        try:
+            payloads.append(json.loads(chunk))
+        except ValueError:
+            continue
+        dump_graphql_body(dump_dir, group_name, "embedded", chunk)
+    return payloads
+
+
+def _collect_posts(node, ctx, out):
+    """
+    Scende ricorsivamente nel JSON portandosi dietro il "contesto" più
+    vicino (post_id, autore, data, permalink): ogni oggetto con un campo
+    message.text viene registrato come candidato post con quel contesto.
+    """
+    if isinstance(node, list):
+        for item in node:
+            _collect_posts(item, ctx, out)
+        return
+    if not isinstance(node, dict):
+        return
+
+    post_id = node.get("post_id")
+    if isinstance(post_id, (str, int)) and str(post_id).isdigit():
+        ctx = {**ctx, "post_id": str(post_id)}
+
+    creation_time = node.get("creation_time")
+    if isinstance(creation_time, int) and creation_time > 0:
+        ctx = {**ctx, "creation_time": creation_time}
+
+    actors = node.get("actors")
+    if isinstance(actors, list) and actors and isinstance(actors[0], dict) and actors[0].get("name"):
+        ctx = {**ctx, "author": actors[0]["name"]}
+
+    for key in ("url", "wwwURL"):
+        value = node.get(key)
+        if isinstance(value, str):
+            url_match = GROUP_POST_URL_RE.match(value)
+            if url_match:
+                ctx = {**ctx, "url": url_match.group(0)}
+                break
+
+    message = node.get("message")
+    if isinstance(message, dict) and isinstance(message.get("text"), str) and message["text"].strip():
+        out.append({**ctx, "text": message["text"]})
+
+    for value in node.values():
+        if isinstance(value, (dict, list)):
+            _collect_posts(value, ctx, out)
+
+
+def extract_graphql_posts(payloads, group_name, group_url):
+    """
+    Trasforma i JSON ricevuti in una lista di post nello stesso formato
+    di get_top_post(). Lo stesso post può comparire più volte nei JSON:
+    si tiene la versione con il testo più lungo. Senza un ID reale
+    (post_id o permalink) il candidato viene scartato, per non avvisare
+    su "message" che non sono post del gruppo.
+    """
+    candidates = []
+    for payload in payloads:
+        try:
+            _collect_posts(payload, {}, candidates)
+        except RecursionError:
+            continue
+
+    posts = {}
+    for item in candidates:
+        post_id = item.get("post_id")
+        if not post_id and item.get("url"):
+            id_match = POST_ID_FROM_URL_RE.search(item["url"])
+            post_id = id_match.group(1) if id_match else None
+        if not post_id:
+            continue
+
+        text = clean_facebook_text(item["text"]).strip()
+        if not text:
+            continue
+
+        existing = posts.get(post_id)
+        if existing and len(existing["text"]) >= len(text):
+            continue
+
+        posts[post_id] = {
+            "id": f"fb:{post_id}",
+            "author": item.get("author"),
+            "text": text,
+            "url": item.get("url") or f"{group_url.rstrip('/')}/posts/{post_id}",
+            "hrefs": [],
+            "group_name": group_name,
+            "group_url": group_url,
+            "creation_time": item.get("creation_time"),
+        }
+    return list(posts.values())
+
+
+def get_graphql_posts(driver, group_name, group_url, dump_dir=None):
+    """
+    Da chiamare subito dopo driver.get(): raccoglie le risposte di rete e
+    i JSON incorporati e restituisce i post trovati. Continua a leggere
+    il log finché arrivano nuove risposte (il feed è spesso diviso in più
+    chiamate), fino a GRAPHQL_WAIT_TIMEOUT.
+    """
+    payloads = read_embedded_payloads(driver, group_name, dump_dir)
+    pending = []
+    posts = extract_graphql_posts(payloads, group_name, group_url)
+
+    deadline = time.time() + GRAPHQL_WAIT_TIMEOUT
+    while time.time() < deadline:
+        bodies = read_graphql_bodies(driver, pending)
+        for body in bodies:
+            dump_graphql_body(dump_dir, group_name, "graphql", body)
+            payloads.extend(parse_json_payloads(body))
+        if bodies:
+            posts = extract_graphql_posts(payloads, group_name, group_url)
+        elif posts and not pending:
+            break
+        time.sleep(GRAPHQL_POLL_INTERVAL)
+
+    return posts
+
+
+def check_group_graphql(driver, group, chats, alerted_posts, seen_ids, dump_dir=None):
+    """
+    Equivalente di check_group() per --source graphql: invece del solo post
+    in cima, esamina tutti i post trovati nelle risposte e processa quelli
+    non ancora visti (seen_ids è un set di ID per gruppo). Stessi valori
+    di ritorno di check_group(): "new", "same", "failed".
+    """
+    group_name = group["name"]
+    group_url = group["url"]
+
+    posts = None
+    for attempt in range(1, GROUP_CHECK_RETRIES + 1):
+        try:
+            drain_network_log(driver)
+            driver.get(build_group_url(group_url))
+            posts = get_graphql_posts(driver, group_name, group_url, dump_dir)
+            break
+
+        except KeyboardInterrupt:
+            raise
+
+        except Exception as e:
+            print(
+                f"  Tentativo {attempt}/{GROUP_CHECK_RETRIES} fallito per "
+                f"{group_name}: {type(e).__name__}: {e}"
+            )
+            if attempt < GROUP_CHECK_RETRIES:
+                time.sleep(GROUP_CHECK_RETRY_DELAY)
+                try:
+                    driver.refresh()
+                except Exception:
+                    pass
+    else:
+        print(f"Errore durante il controllo di {group_name}: tutti i {GROUP_CHECK_RETRIES} tentativi falliti.")
+        return "failed"
+
+    print(f"[{time.strftime('%H:%M:%S')}] [{group_name} : {group_url}] Controllo eseguito (graphql, {len(posts)} post).")
+
+    if not posts:
+        print(
+            f"  [{group_name}] Nessun post estratto dalle risposte: pagina non caricata, "
+            "login scaduto o formato JSON cambiato (usa --graphql-dump per ispezionarlo)."
+        )
+        return "failed"
+
+    first_pass = not seen_ids
+    now = time.time()
+    new_count = 0
+
+    for post in posts:
+        if post["id"] in seen_ids:
+            continue
+        seen_ids.add(post["id"])
+        new_count += 1
+
+        created = post.get("creation_time")
+        if created is not None and now - created > GRAPHQL_MAX_POST_AGE:
+            continue
+        if created is None and first_pass:
+            # senza data non si distingue un post nuovo da uno vecchio: al
+            # primo giro lo si segna solo come visto, per non inondare di
+            # alert vecchi annunci all'avvio
+            continue
+
+        print(f"  Testo estratto: {post['text'][:200]!r}")
+        if post["author"]:
+            print(f"  Autore: {post['author']!r}")
+        with STATE_LOCK:
+            process_top_post(post, alerted_posts, chats)
+
+    return "new" if new_count else "same"
+
+
 def send_telegram_message(text, chat_id):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
@@ -816,6 +1132,28 @@ def parse_args():
             "da usare con --headless per limitare il consumo di RAM."
         ),
     )
+    parser.add_argument(
+        "--source",
+        choices=("dom", "graphql"),
+        default="dom",
+        help=(
+            "Come leggere i post. 'dom' (default): legge il testo del post in "
+            "cima al feed dalla pagina e lo ripulisce. 'graphql': legge i JSON "
+            "che Facebook invia al browser (risposte /api/graphql/ e JSON "
+            "incorporati nell'HTML), con ID reale e tutti i post caricati, "
+            "non solo il primo. Sperimentale: il formato non è documentato."
+        ),
+    )
+    parser.add_argument(
+        "--graphql-dump",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Solo con --source graphql: salva in DIR i JSON grezzi ricevuti, "
+            "per ispezionarli se l'estrazione non trova post."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -848,6 +1186,11 @@ def build_driver(profile_dir, args):
 
     options.add_argument(f"--user-data-dir={profile_dir}")
     options.add_argument("--blink-settings=imagesEnabled=false")
+
+    if args.source == "graphql":
+        # abilita il log di rete di Chrome: serve a trovare le risposte
+        # /api/graphql/ di cui leggere poi il corpo via CDP
+        options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
 
     if sys.platform != "win32":
         service = Service("/usr/bin/chromedriver")
@@ -989,7 +1332,10 @@ def worker_loop(driver, chats, alerted_posts, last_seen_ids, groups_by_url, inte
 
         group = groups_by_url[group_url]
         try:
-            result = check_group(driver, group, chats, alerted_posts, last_seen_ids)
+            if args.source == "graphql":
+                result = check_group_graphql(driver, group, chats, alerted_posts, last_seen_ids[group_url], args.graphql_dump)
+            else:
+                result = check_group(driver, group, chats, alerted_posts, last_seen_ids)
         except KeyboardInterrupt:
             raise
         except Exception as e:
@@ -1010,6 +1356,7 @@ def main():
     print("Avvio monitor Facebook multi-gruppo...")
     print("Profilo Chrome:", CHROME_PROFILE)
     print("Modalità:", "headless (senza finestra)" if args.headless else "con finestra grafica")
+    print("Sorgente post:", args.source)
 
     if args.headless and not CHROME_PROFILE.exists():
         print(
@@ -1041,7 +1388,8 @@ def main():
     driver = build_driver(CHROME_PROFILE, args)
     drivers = [driver]
 
-    last_seen_ids = {g["url"]: None for g in GROUPS}
+    # dom: ultimo ID del post in cima per gruppo; graphql: insieme degli ID già visti
+    last_seen_ids = {g["url"]: (set() if args.source == "graphql" else None) for g in GROUPS}
 
     try:
         first_group = GROUPS[0]
@@ -1063,7 +1411,10 @@ def main():
             print(f"Ogni gruppo parte da {GROUP_CHECK_DEFAULT_INTERVAL}s tra un controllo e il successivo:")
             print(f"  si restringe fino a {GROUP_CHECK_MIN_INTERVAL}s se trova post nuovi di seguito,")
             print(f"  si allarga fino a {GROUP_CHECK_MAX_INTERVAL}s se resta silenzioso.")
-        print("Ad ogni controllo esamino solo il post in cima al feed (posinset=1) del gruppo.")
+        if args.source == "graphql":
+            print("Sorgente graphql: ad ogni controllo esamino tutti i post trovati nelle risposte di Facebook.")
+        else:
+            print("Ad ogni controllo esamino solo il post in cima al feed (posinset=1) del gruppo.")
         print()
 
         # Gli eventuali worker aggiuntivi partono dopo il login sul profilo

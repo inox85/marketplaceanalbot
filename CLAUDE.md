@@ -49,6 +49,10 @@ Between full cycles over all groups, the loop sleeps `CHECK_INTERVAL` (30s) seco
 
 `chiudi_chrome()` kills any process with "chrome" in its name at startup, to ensure a clean single Chrome instance under Selenium's control — be aware this affects any other running Chrome/Chromium processes on the machine.
 
+## Alternative source: `--source graphql` (experimental)
+
+`python main.py --source graphql` (default is `--source dom`, the pipeline above) reads posts from the JSON Facebook sends to the browser instead of the rendered DOM: `/api/graphql/` responses (found via Chrome's `performance` log, bodies fetched with CDP `Network.getResponseBody`) plus `<script type="application/json">` blobs in the page HTML. `check_group_graphql()` examines every post found (not just the top one), uses the real `post_id` as ID (`fb:<post_id>`, so old text-based keys in `alerted_posts.json` don't match), and skips posts older than `GRAPHQL_MAX_POST_AGE` (or, without a creation date, everything on the first pass of a group). The extraction in `_collect_posts()` is heuristic because the JSON format is undocumented; if it finds no posts, run with `--graphql-dump DIR` to save the raw JSON and adapt it.
+
 ## Unrelated script
 
 `fontanelli.py` is a standalone, unrelated one-off script (queries the Overpass API for public drinking fountains in Florence) — it has no connection to the Facebook monitor and isn't invoked by `main.py`.
