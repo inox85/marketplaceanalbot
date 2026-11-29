@@ -1232,8 +1232,12 @@ def tabs_worker_loop(driver, groups, chats, alerted_posts, seen_ids, args, stop_
         next_cycle = max(started + args.tabs_interval, time.time() + TABS_MIN_GAP)
 
 
-def send_telegram_message(text, chat_id):
+def redact(value):
+    """Toglie il token del bot dai messaggi di errore prima di stamparli nel log."""
+    return str(value).replace(TELEGRAM_BOT_TOKEN, "<TOKEN>")
 
+
+def send_telegram_message(text, chat_id, as_html=False):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     data = {
         "chat_id": chat_id,
