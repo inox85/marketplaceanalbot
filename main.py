@@ -905,16 +905,17 @@ def extract_graphql_posts(payloads, group_name, group_url):
         if existing and len(existing["text"]) >= len(text):
             continue
 
-        posts[post_id] = {
-            "id": f"fb:{post_id}",
-            "author": item.get("author"),
-            "text": text,
-            "url": item.get("url") or f"{group_url.rstrip('/')}/posts/{post_id}",
-            "hrefs": [],
-            "group_name": group_name,
-            "group_url": group_url,
-            "creation_time": item.get("creation_time"),
-        }
+        # stesso formato di get_top_post() (campi usati da process_top_post
+        # e build_alert_message), ma con l'ID reale al posto di quello
+        # derivato dal testo
+        meta = {"author": item.get("author") or "", "location": "", "rel_time": "", "published": ""}
+        post = build_post(
+            group_name, group_url, meta, text,
+            post_url=item.get("url") or f"{group_url.rstrip('/')}/posts/{post_id}",
+        )
+        post["id"] = f"fb:{post_id}"
+        post["creation_time"] = item.get("creation_time")
+        posts[post_id] = post
     return list(posts.values())
 
 
@@ -1778,8 +1779,12 @@ def parse_args():
         help=(
             "Solo con --source graphql: salva in DIR i JSON grezzi ricevuti, "
             "per ispezionarli se l'estrazione non trova post."
-
         ),
+    )
+    parser.add_argument(
+        "--login",
+        action="store_true",
+        help="Richiesta di login su FB, comporta una pausa per logarsi",
     )
     return parser.parse_args()
 
