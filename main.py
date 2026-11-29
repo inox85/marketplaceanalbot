@@ -154,6 +154,13 @@ GRAPHQL_URL_HINT = "/api/graphql"
 GRAPHQL_WAIT_TIMEOUT = 10        # secondi massimi di attesa delle risposte dopo il caricamento
 GRAPHQL_POLL_INTERVAL = 1        # secondi tra una lettura del log di rete e la successiva
 GRAPHQL_MAX_POST_AGE = 2 * 3600  # post più vecchi (se la data è nota) vengono segnati come visti senza alert
+GRAPHQL_BODY_RETRIES = 5         # letture fallite del corpo di una risposta prima di scartarla
+
+# Modalità --tabs: una scheda per gruppo, tutte ricaricate insieme ad ogni giro.
+TABS_DEFAULT_INTERVAL = 30       # secondi tra l'inizio di due giri di ricarica
+TABS_MIN_GAP = 5                 # pausa minima tra la fine di un giro e l'inizio del successivo
+TABS_LOAD_TIMEOUT = 20           # secondi massimi di attesa del caricamento di una scheda
+TABS_NAV_JITTER = (0.3, 1.0)     # pausa casuale tra l'avvio della navigazione di due schede
 
 CHROME_PROFILE = Path.cwd() / "chrome_profile"
 
@@ -769,12 +776,14 @@ def drain_network_log(driver):
         pass
 
 
-def read_graphql_bodies(driver, pending):
+def read_graphql_bodies(driver, pending, max_tries=GRAPHQL_BODY_RETRIES):
     """
     Legge dal log di rete le nuove risposte /api/graphql/ e ne recupera il
-    corpo via CDP. Se un corpo non è ancora disponibile (risposta in corso)
-    l'ID richiesta resta in `pending` e viene ritentato alla lettura
-    successiva.
+    corpo via CDP. `pending` è un dict {requestId: tentativi falliti}: se un
+    corpo non è ancora disponibile (risposta in corso) resta lì e viene
+    ritentato alla lettura successiva, fino a `max_tries` tentativi
+    (None = mai scartato: serve in modalità --tabs, dove una richiesta può
+    appartenere a un'altra scheda e va ritentata quando la si visita).
     """
     try:
         entries = driver.get_log("performance")
@@ -790,17 +799,20 @@ def read_graphql_bodies(driver, pending):
         if message.get("method") != "Network.responseReceived":
             continue
         params = message.get("params", {})
-        if GRAPHQL_URL_HINT in params.get("response", {}).get("url", ""):
-            pending.append(params.get("requestId"))
+        request_id = params.get("requestId")
+        if request_id and GRAPHQL_URL_HINT in params.get("response", {}).get("url", ""):
+            pending.setdefault(request_id, 0)
 
     bodies = []
-    still_pending = []
-    for request_id in pending:
+    for request_id in list(pending):
         try:
             result = driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": request_id})
         except Exception:
-            still_pending.append(request_id)
+            pending[request_id] += 1
+            if max_tries is not None and pending[request_id] >= max_tries:
+                del pending[request_id]
             continue
+        del pending[request_id]
         body = result.get("body") or ""
         if result.get("base64Encoded"):
             try:
@@ -808,7 +820,6 @@ def read_graphql_bodies(driver, pending):
             except Exception:
                 continue
         bodies.append(body)
-    pending[:] = still_pending
     return bodies
 
 
@@ -927,7 +938,7 @@ def get_graphql_posts(driver, group_name, group_url, dump_dir=None):
     chiamate), fino a GRAPHQL_WAIT_TIMEOUT.
     """
     payloads = read_embedded_payloads(driver, group_name, dump_dir)
-    pending = []
+    pending = {}
     posts = extract_graphql_posts(payloads, group_name, group_url)
 
     deadline = time.time() + GRAPHQL_WAIT_TIMEOUT
@@ -945,12 +956,65 @@ def get_graphql_posts(driver, group_name, group_url, dump_dir=None):
     return posts
 
 
+def handle_graphql_result(driver, group, posts, chats, alerted_posts, seen_ids):
+    """
+    Dopo aver letto i post di un gruppo (da check_group_graphql o da un giro
+    di schede): se non c'è nessun post controlla se Facebook chiede login o
+    ha bloccato il bot (stessi avvisi della modalità dom), altrimenti
+    processa i post non ancora visti (seen_ids è un set di ID per gruppo).
+    Stessi valori di ritorno di check_group(): "new", "same", "failed",
+    "blocked".
+    """
+    group_name = group["name"]
+    group_url = group["url"]
+
+    print(f"[{time.strftime('%H:%M:%S')}] [{group_name} : {group_url}] Controllo eseguito (graphql, {len(posts)} post).")
+
+    if not posts:
+        problem = detect_facebook_problem(driver)
+        if problem:
+            report_facebook_problem(driver, *problem, group_name, chats)
+            return "blocked"
+        print(
+            f"  [{group_name}] Nessun post estratto dalle risposte: pagina non caricata "
+            "o formato JSON cambiato (usa --graphql-dump per ispezionarlo)."
+        )
+        return "failed"
+
+    report_facebook_ok(chats)
+
+    first_pass = not seen_ids
+    now = time.time()
+    new_count = 0
+
+    for post in posts:
+        if post["id"] in seen_ids:
+            continue
+        seen_ids.add(post["id"])
+        new_count += 1
+
+        created = post.get("creation_time")
+        if created is not None and now - created > GRAPHQL_MAX_POST_AGE:
+            continue
+        if created is None and first_pass:
+            # senza data non si distingue un post nuovo da uno vecchio: al
+            # primo giro lo si segna solo come visto, per non inondare di
+            # alert vecchi annunci all'avvio
+            continue
+
+        print(f"  Testo estratto: {post['text'][:200]!r}")
+        if post["author"]:
+            print(f"  Autore: {post['author']!r}")
+        with STATE_LOCK:
+            process_top_post(post, alerted_posts, chats)
+
+    return "new" if new_count else "same"
+
+
 def check_group_graphql(driver, group, chats, alerted_posts, seen_ids, dump_dir=None):
     """
-    Equivalente di check_group() per --source graphql: invece del solo post
-    in cima, esamina tutti i post trovati nelle risposte e processa quelli
-    non ancora visti (seen_ids è un set di ID per gruppo). Stessi valori
-    di ritorno di check_group(): "new", "same", "failed".
+    Equivalente di check_group() per --source graphql: carica il gruppo,
+    legge tutti i post dalle risposte e processa quelli non ancora visti.
     """
     group_name = group["name"]
     group_url = group["url"]
@@ -981,41 +1045,191 @@ def check_group_graphql(driver, group, chats, alerted_posts, seen_ids, dump_dir=
         print(f"Errore durante il controllo di {group_name}: tutti i {GROUP_CHECK_RETRIES} tentativi falliti.")
         return "failed"
 
-    print(f"[{time.strftime('%H:%M:%S')}] [{group_name} : {group_url}] Controllo eseguito (graphql, {len(posts)} post).")
+    return handle_graphql_result(driver, group, posts, chats, alerted_posts, seen_ids)
 
-    if not posts:
-        print(
-            f"  [{group_name}] Nessun post estratto dalle risposte: pagina non caricata, "
-            "login scaduto o formato JSON cambiato (usa --graphql-dump per ispezionarlo)."
-        )
-        return "failed"
 
-    first_pass = not seen_ids
-    now = time.time()
-    new_count = 0
+# ============================================================
+# MODALITA' SCHEDE (--tabs): una scheda per gruppo
+# ============================================================
+# Invece di aprire un gruppo alla volta, ogni worker tiene aperta una
+# scheda per ciascuno dei suoi gruppi. Ad ogni giro:
+#   1. svuota il log di rete;
+#   2. avvia la navigazione di tutte le schede (i caricamenti avvengono in
+#      parallelo, con una piccola pausa casuale tra l'una e l'altra);
+#   3. visita le schede una per una: la porta in primo piano (Facebook può
+#      rimandare il caricamento di una scheda nascosta), aspetta la fine
+#      del caricamento e legge le risposte GraphQL che le appartengono.
+# Un giro dura quindi circa quanto il caricamento più lento, non la somma
+# dei caricamenti. Una scheda chiusa o morta viene ricreata al giro dopo.
 
-    for post in posts:
-        if post["id"] in seen_ids:
+def apply_resource_blocking(driver):
+    """
+    Font e media non servono a estrarre i post: li blocchiamo via CDP oltre
+    alle immagini (già disattivate dalle opzioni di Chrome) per alleggerire
+    il caricamento. Non tocchiamo i CSS: senza stile, elementi che Facebook
+    nasconde a video potrebbero risultare "visibili" nel DOM e sporcare il
+    testo estratto in modalità dom. Va applicato ad ogni scheda nuova.
+    """
+    try:
+        driver.execute_cdp_cmd("Network.enable", {})
+        driver.execute_cdp_cmd("Network.setBlockedURLs", {
+            "urls": [
+                "*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot",
+                "*.mp4", "*.webm", "*.ogg", "*.mp3", "*.avi", "*.mov",
+            ]
+        })
+    except Exception as e:
+        print("Impossibile impostare il blocco extra di font/media via CDP:", e)
+
+
+def ensure_tab(driver, tabs, group):
+    """Porta Selenium sulla scheda del gruppo, ricreandola se è stata chiusa o è morta."""
+    handle = tabs.get(group["url"])
+    if handle:
+        try:
+            driver.switch_to.window(handle)
+            return handle
+        except Exception:
+            print(f"  [{group['name']}] Scheda non più raggiungibile, la ricreo.")
+    try:
+        driver.switch_to.new_window("tab")
+        apply_resource_blocking(driver)
+        handle = driver.current_window_handle
+        tabs[group["url"]] = handle
+        return handle
+    except Exception as e:
+        print(f"  [{group['name']}] Impossibile aprire una scheda: {type(e).__name__}: {e}")
+        return None
+
+
+def start_tab_navigation(driver, group):
+    """
+    Avvia (senza aspettare) il caricamento del gruppo nella scheda corrente.
+    Il marcatore window.__fbbot sopravvive solo nel vecchio documento: la
+    sua assenza dice che la navigazione è davvero avvenuta, e che quello
+    che leggiamo non è la pagina del giro precedente.
+    """
+    driver.execute_script(
+        "window.__fbbot = true; window.location.href = arguments[0];",
+        build_group_url(group["url"]),
+    )
+
+
+def wait_for_tab_load(driver):
+    """Aspetta che la scheda corrente abbia caricato il nuovo documento."""
+    deadline = time.time() + TABS_LOAD_TIMEOUT
+    while time.time() < deadline:
+        try:
+            if driver.execute_script("return !window.__fbbot && document.readyState === 'complete'"):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def collect_tab_posts(driver, group, pending, dump_dir):
+    """
+    Legge i post della scheda corrente dopo il caricamento. `pending` è
+    condiviso tra tutte le schede del giro: dal log di rete (che può
+    contenere le richieste di più schede) ogni scheda si prende quelle di
+    cui riesce a leggere il corpo, le altre restano per le schede seguenti.
+    """
+    group_name = group["name"]
+    group_url = group["url"]
+
+    try:
+        driver.execute_cdp_cmd("Page.bringToFront", {})
+    except Exception:
+        pass
+
+    if not wait_for_tab_load(driver):
+        print(f"  [{group_name}] Caricamento della scheda non completato in {TABS_LOAD_TIMEOUT}s.")
+
+    payloads = read_embedded_payloads(driver, group_name, dump_dir)
+    posts = extract_graphql_posts(payloads, group_name, group_url)
+
+    deadline = time.time() + GRAPHQL_WAIT_TIMEOUT
+    idle_polls = 0
+    while time.time() < deadline:
+        bodies = read_graphql_bodies(driver, pending, max_tries=None)
+        for body in bodies:
+            dump_graphql_body(dump_dir, group_name, "graphql", body)
+            payloads.extend(parse_json_payloads(body))
+        if bodies:
+            posts = extract_graphql_posts(payloads, group_name, group_url)
+            idle_polls = 0
+        else:
+            idle_polls += 1
+        if posts and idle_polls >= 2:
+            break
+        time.sleep(GRAPHQL_POLL_INTERVAL)
+
+    return posts
+
+
+def run_tabs_cycle(driver, groups, tabs, chats, alerted_posts, seen_ids, dump_dir):
+    """Un giro completo su tutte le schede. Ritorna False se Facebook ha bloccato il bot (giro interrotto)."""
+    live = [g for g in groups if ensure_tab(driver, tabs, g)]
+
+    # svuota il log di tutte le schede prima di avviare qualsiasi navigazione
+    for group in live:
+        if ensure_tab(driver, tabs, group):
+            drain_network_log(driver)
+
+    started = []
+    for group in live:
+        try:
+            if not ensure_tab(driver, tabs, group):
+                continue
+            start_tab_navigation(driver, group)
+            started.append(group)
+        except Exception as e:
+            print(f"  [{group['name']}] Navigazione non avviata: {type(e).__name__}: {e}")
+        time.sleep(random.uniform(*TABS_NAV_JITTER))
+
+    pending = {}
+    for group in started:
+        try:
+            if not ensure_tab(driver, tabs, group):
+                continue
+            posts = collect_tab_posts(driver, group, pending, dump_dir)
+            result = handle_graphql_result(driver, group, posts, chats, alerted_posts, seen_ids[group["url"]])
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            print(f"  [{group['name']}] Errore nella lettura della scheda: {type(e).__name__}: {e}")
             continue
-        seen_ids.add(post["id"])
-        new_count += 1
+        if result == "blocked":
+            return False
+    return True
 
-        created = post.get("creation_time")
-        if created is not None and now - created > GRAPHQL_MAX_POST_AGE:
+
+def tabs_worker_loop(driver, groups, chats, alerted_posts, seen_ids, args, stop_event):
+    """Worker della modalità --tabs: possiede un Chrome e le schede dei gruppi che gli sono assegnati."""
+    # la prima scheda è la finestra già aperta da main(); le altre si
+    # creano al primo giro (vedi ensure_tab)
+    tabs = {groups[0]["url"]: driver.current_window_handle}
+    print(f"Worker schede: {len(groups)} gruppi, giro ogni {args.tabs_interval}s.")
+
+    next_cycle = time.time()
+    while not stop_event.is_set():
+        if fb_paused():
+            # Facebook ha bloccato il bot o vuole il login: stiamo fermi
+            stop_event.wait(1)
             continue
-        if created is None and first_pass:
-            # senza data non si distingue un post nuovo da uno vecchio: al
-            # primo giro lo si segna solo come visto, per non inondare di
-            # alert vecchi annunci all'avvio
+        if time.time() < next_cycle:
+            stop_event.wait(0.5)
             continue
 
-        print(f"  Testo estratto: {post['text'][:200]!r}")
-        if post["author"]:
-            print(f"  Autore: {post['author']!r}")
-        with STATE_LOCK:
-            process_top_post(post, alerted_posts, chats)
-
-    return "new" if new_count else "same"
+        started = time.time()
+        try:
+            run_tabs_cycle(driver, groups, tabs, chats, alerted_posts, seen_ids, args.graphql_dump)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            print(f"Errore inatteso nel giro delle schede: {type(e).__name__}: {e}")
+        next_cycle = max(started + args.tabs_interval, time.time() + TABS_MIN_GAP)
 
 
 def send_telegram_message(text, chat_id):
@@ -1786,7 +2000,30 @@ def parse_args():
         action="store_true",
         help="Richiesta di login su FB, comporta una pausa per logarsi",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--tabs",
+        action="store_true",
+        help=(
+            "Una scheda aperta per ogni gruppo, tutte ricaricate insieme ad "
+            "ogni giro (invece di aprire un gruppo alla volta): un giro dura "
+            "quanto il caricamento più lento, ma costa più RAM (una scheda "
+            "di Facebook per gruppo). Implica --source graphql. Con "
+            "--workers N i gruppi vengono divisi tra N Chrome, ciascuno con "
+            "le sue schede."
+        ),
+    )
+    parser.add_argument(
+        "--tabs-interval",
+        type=int,
+        default=TABS_DEFAULT_INTERVAL,
+        metavar="SECONDI",
+        help=f"Solo con --tabs: secondi tra l'inizio di due giri di ricarica (default {TABS_DEFAULT_INTERVAL}).",
+    )
+    args = parser.parse_args()
+    if args.tabs:
+        args.source = "graphql"
+        args.tabs_interval = max(5, args.tabs_interval)
+    return args
 
 
 def clone_chrome_profile(worker_index, fresh=False):
@@ -1851,22 +2088,7 @@ def build_driver(profile_dir, args, interactive=False):
     if interactive:
         return driver
 
-    try:
-        # Font e media non servono a estrarre il testo del post: li
-        # blocchiamo via CDP oltre alle immagini (già disattivate sopra)
-        # per alleggerire ulteriormente il caricamento. Non tocchiamo i
-        # CSS: senza stile, elementi che Facebook nasconde a video
-        # potrebbero risultare "visibili" nel DOM e sporcare il testo
-        # estratto da get_top_post().
-        driver.execute_cdp_cmd("Network.enable", {})
-        driver.execute_cdp_cmd("Network.setBlockedURLs", {
-            "urls": [
-                "*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot",
-                "*.mp4", "*.webm", "*.ogg", "*.mp3", "*.avi", "*.mov",
-            ]
-        })
-    except Exception as e:
-        print("Impossibile impostare il blocco extra di font/media via CDP:", e)
+    apply_resource_blocking(driver)
 
     return driver
 
@@ -2076,7 +2298,9 @@ def main():
 
 
         print()
-        if args.fixed_interval:
+        if args.tabs:
+            print(f"Monitoraggio avviato in modalità schede: una scheda per gruppo, tutte ricaricate ogni {args.tabs_interval}s.")
+        elif args.fixed_interval:
             print(f"Monitoraggio avviato con intervallo fisso di {GROUP_CHECK_DEFAULT_INTERVAL}s per gruppo (algoritmo di priorità disattivato).")
         else:
             print("Monitoraggio avviato con intervallo adattivo per gruppo.")
@@ -2114,14 +2338,26 @@ def main():
 
         def start_workers(worker_drivers):
             event = threading.Event()
-            started = [
-                threading.Thread(
-                    target=worker_loop,
-                    args=(d, chats, alerted_posts, last_seen_ids, groups_by_url, intervals, schedule, args, event),
-                    daemon=True,
-                )
-                for d in worker_drivers
-            ]
+            if args.tabs:
+                # ogni Chrome tiene una scheda per ciascuno dei gruppi che
+                # gli spettano (divisione a turno tra i worker)
+                started = [
+                    threading.Thread(
+                        target=tabs_worker_loop,
+                        args=(d, GROUPS[i::len(worker_drivers)], chats, alerted_posts, last_seen_ids, args, event),
+                        daemon=True,
+                    )
+                    for i, d in enumerate(worker_drivers)
+                ]
+            else:
+                started = [
+                    threading.Thread(
+                        target=worker_loop,
+                        args=(d, chats, alerted_posts, last_seen_ids, groups_by_url, intervals, schedule, args, event),
+                        daemon=True,
+                    )
+                    for d in worker_drivers
+                ]
             for t in started:
                 t.start()
             return started, event

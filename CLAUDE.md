@@ -53,6 +53,10 @@ Between full cycles over all groups, the loop sleeps `CHECK_INTERVAL` (30s) seco
 
 `python main.py --source graphql` (default is `--source dom`, the pipeline above) reads posts from the JSON Facebook sends to the browser instead of the rendered DOM: `/api/graphql/` responses (found via Chrome's `performance` log, bodies fetched with CDP `Network.getResponseBody`) plus `<script type="application/json">` blobs in the page HTML. `check_group_graphql()` examines every post found (not just the top one), uses the real `post_id` as ID (`fb:<post_id>`, so old text-based keys in `alerted_posts.json` don't match), and skips posts older than `GRAPHQL_MAX_POST_AGE` (or, without a creation date, everything on the first pass of a group). The extraction in `_collect_posts()` is heuristic because the JSON format is undocumented; if it finds no posts, run with `--graphql-dump DIR` to save the raw JSON and adapt it.
 
+### `--tabs` (experimental, implies `--source graphql`)
+
+`python main.py --headless --tabs [--tabs-interval 30] [--workers N]` keeps one tab open per group and, every `--tabs-interval` seconds, reloads all of them together (`run_tabs_cycle()`/`tabs_worker_loop()`): drain the network log, start the navigation of every tab (small random jitter between them), then visit each tab in turn (`Page.bringToFront`, wait for load, read the JSON that belongs to it). The `performance` log may mix requests of several tabs, so `pending` is shared across the tab visits and each tab claims the request ids whose body it can read via CDP. Dead tabs are recreated on the next cycle. With `--workers N` the groups are split round-robin across N Chrome instances, each with its own tabs. Costs more RAM (one Facebook renderer per group). Facebook login/block detection and the adaptive-interval scheduler: login/block detection is shared with the other modes (`handle_graphql_result()`), the adaptive scheduler is not used here.
+
 ## Unrelated script
 
 `fontanelli.py` is a standalone, unrelated one-off script (queries the Overpass API for public drinking fountains in Florence) — it has no connection to the Facebook monitor and isn't invoked by `main.py`.
